@@ -36,6 +36,12 @@ def _normalized():
                 "market": {"odds": {"home": 1.95, "draw": 3.4, "away": 4.0}},
             },
         ],
+        "schedule_window": {
+            "start_after": "2026-06-25T00:00:00+08:00",
+            "start_before": "2026-06-26T00:00:00+08:00",
+            "sporttery_filtered": 1,
+            "market_filtered": 2,
+        },
         "unmatched": [],
     }
 
@@ -70,6 +76,73 @@ class AnalysisTests(unittest.TestCase):
         self.assertTrue(report["combo_candidates"])
         self.assertTrue(all(combo["legs"][0]["match_id"] != combo["legs"][1]["match_id"] for combo in report["combo_candidates"]))
         self.assertTrue(all(leg["single_ev"] > 0 for combo in report["combo_candidates"] for leg in combo["legs"]))
+        first_combo = report["combo_candidates"][0]
+        self.assertAlmostEqual(
+            first_combo["combo_ev"],
+            first_combo["combo_probability"] * first_combo["combo_odds"] - 1,
+        )
+
+    def test_analyze_can_build_three_leg_combos_with_multiplicative_ev(self):
+        normalized = _normalized()
+        normalized["matches"].append(
+            {
+                "match_id": "M003",
+                "home_team": "Echo",
+                "away_team": "Foxtrot",
+                "start_time": "2026-06-25T14:00:00+00:00",
+                "market_type": "1x2",
+                "handicap": "",
+                "matched_status": "matched",
+                "match_confidence": 1.0,
+                "sporttery": {"odds": {"home": 2.2, "draw": 3.2, "away": 3.3}},
+                "market": {"odds": {"home": 1.9, "draw": 3.4, "away": 4.1}},
+            }
+        )
+
+        report = analyze(normalized, combo_sizes=(3,), combo_ev_threshold=0.0, max_data_age_minutes=1000000)
+
+        self.assertTrue(report["combo_candidates"])
+        first_combo = report["combo_candidates"][0]
+        self.assertEqual(first_combo["combo_size"], 3)
+        self.assertEqual(len(first_combo["legs"]), 3)
+        self.assertAlmostEqual(
+            first_combo["combo_ev"],
+            first_combo["combo_probability"] * first_combo["combo_odds"] - 1,
+        )
+
+    def test_combo_candidates_skip_same_event_even_with_different_match_ids(self):
+        normalized = _normalized()
+        normalized["matches"] = [
+            {
+                "match_id": "M001-1x2",
+                "home_team": "Alpha FC",
+                "away_team": "Beta United",
+                "start_time": "2026-06-25T12:00:00+00:00",
+                "market_type": "1x2",
+                "handicap": "",
+                "matched_status": "matched",
+                "match_confidence": 1.0,
+                "sporttery": {"odds": {"home": 2.4, "draw": 3.2, "away": 3.1}},
+                "market": {"odds": {"home": 1.9, "draw": 3.45, "away": 4.2}},
+            },
+            {
+                "match_id": "M001-hhad",
+                "home_team": "Alpha FC",
+                "away_team": "Beta United",
+                "start_time": "2026-06-25T12:00:00+00:00",
+                "market_type": "handicap_3way",
+                "handicap": "-1",
+                "matched_status": "matched",
+                "match_confidence": 1.0,
+                "sporttery": {"odds": {"home": 2.4, "draw": 3.2, "away": 3.1}},
+                "market": {"odds": {"home": 1.9, "draw": 3.45, "away": 4.2}},
+            },
+        ]
+
+        report = analyze(normalized, combo_ev_threshold=0.0, max_data_age_minutes=1000000)
+
+        self.assertTrue(report["positive_single_ev"])
+        self.assertEqual(report["combo_candidates"], [])
 
     def test_analyze_includes_advanced_method_comparison_without_changing_primary_fields(self):
         report = analyze(_normalized(), combo_ev_threshold=0.08, max_data_age_minutes=1000000)
@@ -82,6 +155,28 @@ class AnalysisTests(unittest.TestCase):
         self.assertEqual(round(first["method_comparison"]["shin"]["fair_probability"], 6), 0.505907)
         self.assertEqual(round(first["method_comparison"]["power"]["fair_probability"], 6), 0.508442)
 
+    def test_report_preserves_schedule_window_for_agent_handoff(self):
+        report = analyze(_normalized(), max_data_age_minutes=1000000)
+        markdown = render_markdown(report)
+
+        self.assertEqual(report["schedule_window"]["sporttery_filtered"], 1)
+        self.assertIn("## schedule_window", markdown)
+        self.assertIn("start_after: 2026-06-25T00:00:00+08:00", markdown)
+        self.assertIn("market_filtered: 2", markdown)
+
+    def test_agent_summary_is_stable_for_handoff(self):
+        report = analyze(_normalized(), combo_ev_threshold=0.08, max_data_age_minutes=1000000)
+        markdown = render_markdown(report)
+
+        summary = report["agent_summary"]
+        self.assertEqual(summary["report_status"], "ok")
+        self.assertEqual(summary["single_ev_count"], len(report["single_ev"]))
+        self.assertEqual(summary["positive_single_count"], len(report["positive_single_ev"]))
+        self.assertEqual(summary["combo_count"], len(report["combo_candidates"]))
+        self.assertEqual(summary["top_positive_single"]["single_ev"], max(item["single_ev"] for item in report["positive_single_ev"]))
+        self.assertIn("## Agent 摘要", markdown)
+        self.assertIn("最优单项", markdown)
+
     def test_analyze_blocks_when_source_time_delta_is_too_large(self):
         normalized = _normalized()
         normalized["inputs"]["market"]["fetched_at"] = "2026-06-25T14:30:00+00:00"
@@ -92,6 +187,9 @@ class AnalysisTests(unittest.TestCase):
         self.assertEqual(report["single_ev"], [])
         self.assertEqual(report["combo_candidates"], [])
         self.assertEqual(report["freshness"]["reason"], "source_time_delta_too_large")
+        self.assertEqual(report["agent_summary"]["report_status"], "blocked")
+        self.assertEqual(report["agent_summary"]["single_ev_count"], 0)
+        self.assertTrue(report["agent_summary"]["review_required"])
 
     def test_single_positive_candidate_does_not_force_pairing(self):
         normalized = _normalized()
@@ -177,6 +275,8 @@ class AnalysisTests(unittest.TestCase):
         self.assertEqual(report["single_ev"], [])
         self.assertEqual(len(report["skipped"]), 2)
         self.assertEqual(len(report["data_quality_warnings"]), 2)
+        self.assertEqual(report["review_summary"]["skipped_reason_counts"]["could not convert string to float: '-'"], 1)
+        self.assertIn("skipped_reason_counts:", markdown)
         self.assertIn("数据质量警告", markdown)
         self.assertEqual(report["conclusion"], "没有可计算的 EV 明细，停止分析，建议空仓并人工复核。")
 
@@ -245,7 +345,7 @@ class AnalysisTests(unittest.TestCase):
         self.assertIn("Shin概率", markdown)
         self.assertIn("指数概率", markdown)
         self.assertIn("正 EV 单项（主算法：比例去水）", markdown)
-        self.assertIn("2 串 1 候选（主算法：比例去水）", markdown)
+        self.assertIn("串关候选（主算法：比例去水）", markdown)
 
     def test_markdown_splits_primary_and_auxiliary_margin_tables(self):
         report = analyze(_normalized(), max_data_age_minutes=1000000)
@@ -325,6 +425,46 @@ class AnalysisTests(unittest.TestCase):
         self.assertIn("shin margin removal failed", report["data_quality_warnings"][0]["reason"])
         self.assertIn("N/A", markdown)
 
+    def test_partial_total_goals_uses_full_market_but_outputs_only_sporttery_outcomes(self):
+        normalized = _normalized()
+        normalized["matches"] = [
+            {
+                "match_id": "M006",
+                "source_match_ids": {"sporttery": "S006", "market": "P006"},
+                "home_team": "Total",
+                "away_team": "Goals",
+                "start_time": "2026-06-25T12:00:00+00:00",
+                "market_type": "total_goals",
+                "handicap": "",
+                "partial_market_reason": "total_goals_tail_not_equivalent",
+                "matched_status": "matched",
+                "match_confidence": 1.0,
+                "sporttery": {"odds": {"0": 8.0, "1": 4.0}},
+                "market": {"odds": {"0": 8.0, "1": 4.0, "2+": 2.0}},
+            }
+        ]
+        normalized["unmatched"] = [
+            {
+                "reason": "total_goals_tail_not_equivalent",
+                "match": {"source_match_id": "S006"},
+                "market": {"odds": {"0": 8.0, "1": 4.0, "7+": 20.0}},
+            }
+        ]
+
+        report = analyze(normalized, max_data_age_minutes=1000000)
+        markdown = render_markdown(report)
+
+        self.assertEqual(report["report_status"], "ok")
+        self.assertEqual([item["outcome"] for item in report["single_ev"]], ["0", "1"])
+        self.assertTrue(all(item["partial_market_reason"] == "total_goals_tail_not_equivalent" for item in report["single_ev"]))
+        self.assertEqual(round(sum(item["fair_probability"] for item in report["single_ev"]), 6), 0.428571)
+        detail = report["agent_summary"]["manual_review_details"][0]
+        self.assertIn("Sporttery=0@8.0,1@4.0,7+@20.0", detail)
+        self.assertIn("Pinnacle=0@8.0,1@4.0,2+@2.0", detail)
+        self.assertIn("calculated=0,1", detail)
+        self.assertIn("skipped=2+,7+", detail)
+        self.assertIn("人工复核明细：Total vs Goals total_goals tail mismatch", markdown)
+
     def test_market_snapshot_incomplete_blocks_report(self):
         normalized = _normalized()
         normalized["snapshot_integrity"] = {
@@ -376,6 +516,9 @@ class AnalysisTests(unittest.TestCase):
         self.assertEqual(len(report["single_ev"]), 18)
         self.assertEqual({item["market_type"] for item in report["single_ev"]}, {"1x2", "handicap_3way"})
         self.assertEqual(len(report["unmatched"]), 3)
+        self.assertEqual(report["review_summary"]["unmatched_reason_counts"]["total_goals_tail_not_equivalent"], 3)
+        self.assertIn("total_goals_tail_not_equivalent=3", report["agent_summary"]["manual_review_reasons"])
+        self.assertIn("人工复核原因：total_goals_tail_not_equivalent=3", render_markdown(report))
 
 
 if __name__ == "__main__":

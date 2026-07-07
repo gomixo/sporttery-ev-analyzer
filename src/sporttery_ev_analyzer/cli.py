@@ -9,6 +9,9 @@ from .backtest import backtest, render_markdown as render_backtest_markdown
 from .io_utils import read_json, write_json
 from .normalization import normalize_pair
 
+DEFAULT_RESULTS_PATH = "data/raw/match_results.json"
+DEFAULT_BACKTEST_THRESHOLDS = [0.0, -0.025, -0.05]
+
 
 def main() -> None:
     parser = argparse.ArgumentParser(prog="sporttery-ev")
@@ -19,6 +22,8 @@ def main() -> None:
     normalize_parser.add_argument("--market-raw", required=True, nargs="+")
     normalize_parser.add_argument("--output", required=True)
     normalize_parser.add_argument("--max-start-delta-minutes", type=int, default=30)
+    normalize_parser.add_argument("--start-after")
+    normalize_parser.add_argument("--start-before")
     normalize_parser.add_argument("--team-aliases")
 
     analyze_parser = subparsers.add_parser("analyze", help="generate JSON and Markdown EV reports")
@@ -27,19 +32,22 @@ def main() -> None:
     analyze_parser.add_argument("--md-output", required=True)
     analyze_parser.add_argument("--ev-threshold", type=float, default=0.0)
     analyze_parser.add_argument("--combo-ev-threshold", type=float, default=0.08)
+    analyze_parser.add_argument("--combo-size", type=int, action="append")
     analyze_parser.add_argument("--kelly-fraction", type=float, default=0.1)
     analyze_parser.add_argument("--max-source-delta-minutes", type=int, default=180)
     analyze_parser.add_argument("--max-data-age-minutes", type=int, default=240)
 
     backtest_parser = subparsers.add_parser("backtest", help="backtest historical EV reports against final scores")
     backtest_parser.add_argument("--reports-dir", default="data/analysis")
-    backtest_parser.add_argument("--results", default="data/raw/fifa_results_june_25_to_now.json")
+    backtest_parser.add_argument("--results", default=DEFAULT_RESULTS_PATH)
     backtest_parser.add_argument("--rerun-dir")
     backtest_parser.add_argument("--team-aliases", default="config/world_cup_2026_team_aliases.json")
     backtest_parser.add_argument("--json-output", required=True)
     backtest_parser.add_argument("--md-output", required=True)
-    backtest_parser.add_argument("--thresholds", type=float, nargs="+", default=[-0.05, -0.025])
+    backtest_parser.add_argument("--thresholds", type=float, nargs="+", default=DEFAULT_BACKTEST_THRESHOLDS)
     backtest_parser.add_argument("--exclude-market-type", action="append", default=[])
+    backtest_parser.add_argument("--start-after")
+    backtest_parser.add_argument("--start-before")
 
     fetch_parser = subparsers.add_parser("fetch-browser", help="safe placeholder for manual low-frequency browser capture")
     fetch_parser.add_argument("--source", required=True, choices=["sporttery_browser", "pinnacle_browser"])
@@ -52,6 +60,8 @@ def main() -> None:
             merge_raw_files([read_json(path) for path in args.sporttery_raw]),
             merge_raw_files([read_json(path) for path in args.market_raw]),
             max_start_delta_minutes=args.max_start_delta_minutes,
+            start_after=args.start_after,
+            start_before=args.start_before,
             team_aliases=read_json(args.team_aliases) if args.team_aliases else None,
         )
         write_json(args.output, normalized)
@@ -62,6 +72,7 @@ def main() -> None:
             read_json(args.normalized),
             ev_threshold=args.ev_threshold,
             combo_ev_threshold=args.combo_ev_threshold,
+            combo_sizes=tuple(args.combo_size or [2]),
             kelly_fraction=args.kelly_fraction,
             max_source_delta_minutes=args.max_source_delta_minutes,
             max_data_age_minutes=args.max_data_age_minutes,
@@ -80,11 +91,13 @@ def main() -> None:
             team_aliases=read_json(args.team_aliases) if args.team_aliases else None,
             thresholds=tuple(args.thresholds),
             excluded_market_types=tuple(args.exclude_market_type),
+            start_after=args.start_after,
+            start_before=args.start_before,
         )
         write_json(args.json_output, report)
         md_path = Path(args.md_output)
         md_path.parent.mkdir(parents=True, exist_ok=True)
-        md_path.write_text(render_backtest_markdown(report), encoding="utf-8-sig")
+        md_path.write_text(render_backtest_markdown(report), encoding="utf-8")
         return
 
     raise SystemExit(

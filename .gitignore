@@ -34,6 +34,7 @@ build/
 *.log
 logs/
 .cache/
+.playwright-mcp/
 .uploads/
 .pytest_cache/
 .mypy_cache/
@@ -58,6 +59,8 @@ docs/
 sporttery-ev-analyzer-docs/
 AGENTS.md
 code_review_report.md
+BACKTEST_RUN_*.md
+BRANCH_DEVELOPMENT.md
 implementation_plan.md
 sports_lottery_value_betting_strategy.md
 ev_betting_simulation_report.md

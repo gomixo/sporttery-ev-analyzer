@@ -17,7 +17,8 @@
 - 获取并保存竞彩与国际赔率数据
 - 将不同来源的赛事、玩法和赔率标准化
 - 计算单项 EV，筛选正期望值选项
-- 生成跨场 2 串 1 候选组合
+- 生成跨场 n 串 1 候选组合
+- 用历史赛果回测单项 EV 表现
 - 输出可复核的 JSON 和 Markdown 分析报告
 
 第一版重点是辅助分析，不做自动下注。
@@ -78,9 +79,9 @@ Pinnacle 通常被视为更接近高效市场的赔率锚点，抽水低，去�
 
 ### 不为凑单牺牲 EV
 
-很多竞彩场景需要 2 串 1。串关会放大收益，也会放大负期望。
+很多竞彩场景需要串关。串关会放大收益，也会放大负期望。
 
-本项目的原则是：只组合不同比赛中的正 EV 选项。若只有一个正 EV 选项，宁可空仓，也不为了凑 2 串 1 加入负 EV 比赛。
+本项目的原则是：只组合不同比赛中的正 EV 选项。若正 EV 选项不足以组成目标串关，宁可空仓，也不为了凑单加入负 EV 比赛。
 
 ## 支持范围
 
@@ -89,6 +90,7 @@ Pinnacle 通常被视为更接近高效市场的赔率锚点，抽水低，去�
 - 胜平负
 - 让球胜平负
 - 总进球数
+- 半全场
 
 数据来源优先考虑：
 
@@ -171,6 +173,26 @@ cp -R skills/sporttery-ev ~/.codex/skills/
 正式 EV 计算只接受官方竞彩与 Pinnacle 快照：竞彩源必须是 `sporttery` 或 `sporttery_browser`，国际赔率源必须是 `pinnacle` 或 `pinnacle_browser`。第三方转引页、预测市场或其他数据源只能人工参考，不能进入计算。
 
 Pinnacle 亚洲让球盘不能直接对比竞彩让球胜平负；Pinnacle 大小球盘也不能直接对比竞彩总进球数。只有数学定义完全一致的三项让球盘或精确/分档总进球数市场才会进入 EV 计算。
+
+半全场回测需要赛果文件包含半场比分。缺少半场比分时，相关投注会保持未结算，不会进入 ROI 分母。
+
+## 回测
+
+回测使用历史 EV 报告和通用赛果文件：
+
+```powershell
+python -m sporttery_ev_analyzer.cli backtest `
+  --reports-dir data/analysis `
+  --results data/raw/match_results.json `
+  --start-after 2026-07-04T00:00:00+08:00 `
+  --start-before 2026-07-08T00:00:00+08:00 `
+  --json-output data/analysis/backtest.json `
+  --md-output data/analysis/backtest.md
+```
+
+默认回测阈值包含 `0`、`-2.5%`、`-5%`。其中 `EV >= 0` 是真实正 EV 口径，负阈值只用于观察。
+
+运行回测前，先补齐 `data/raw/match_results.json`。赛果缺失或半全场缺半场比分时，报告会在覆盖摘要里列出未结算原因。
 
 ## 设计原则
 

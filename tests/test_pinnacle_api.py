@@ -56,6 +56,34 @@ def _ttg_child(parent_id: int, cid: int, buckets: list[str]) -> dict:
     }
 
 
+def _ttg_child_with_description(parent_id: int, cid: int, buckets: list[str], description: str) -> dict:
+    child = _ttg_child(parent_id, cid, buckets)
+    child["special"]["description"] = description
+    return child
+
+
+def _half_full_child(parent_id: int, cid: int, home: str, away: str) -> dict:
+    names = [
+        f"{home} / {home}",
+        f"{home} / Draw",
+        f"{home} / {away}",
+        f"Draw / {home}",
+        "Draw / Draw",
+        f"Draw / {away}",
+        f"{away} / {home}",
+        f"{away} / Draw",
+        f"{away} / {away}",
+    ]
+    return {
+        "id": cid,
+        "parent": {"id": parent_id},
+        "special": {"description": "Half Time / Full Time"},
+        "participants": [
+            {"id": cid * 100 + i, "name": name} for i, name in enumerate(names)
+        ],
+    }
+
+
 class PinnacleApiMappingTests(unittest.TestCase):
     def test_main_matchup_1x2_uses_designation(self):
         main = _main_matchup(100, "Brazil", "Japan")
@@ -157,6 +185,56 @@ class PinnacleApiMappingTests(unittest.TestCase):
         self.assertEqual(set(odds.keys()), set(buckets))
         self.assertEqual(odds["0"], 100)
         self.assertEqual(odds["6+"], 400)
+
+    def test_total_goals_description_is_case_and_space_tolerant(self):
+        buckets = ["0", "1", "2"]
+        main = _main_matchup(100, "Brazil", "Japan")
+        child = _ttg_child_with_description(100, 200, buckets, " exact   total goals ")
+        markets = [
+            _market(100, "moneyline", [
+                {"designation": "home", "price": -142}, {"designation": "draw", "price": 291}, {"designation": "away", "price": 416},
+            ]),
+            _market(200, "moneyline", [
+                {"participantId": 200 * 100 + i, "price": 100 + i * 50} for i in range(3)
+            ]),
+        ]
+
+        raw = matchups_to_raw([main, child], markets, fetched_at="2026-06-29T00:00:00Z")
+
+        match = raw["raw_payload"]["matches"][0]
+        self.assertTrue(any(m["market_type"] == "exact_total_goals" for m in match["markets"]))
+
+    def test_half_full_child_maps_participant_names_to_outcome_keys(self):
+        main = _main_matchup(100, "Brazil", "Japan")
+        child = _half_full_child(100, 300, "Brazil", "Japan")
+        markets = [
+            _market(100, "moneyline", [
+                {"designation": "home", "price": -142}, {"designation": "draw", "price": 291}, {"designation": "away", "price": 416},
+            ]),
+            _market(300, "moneyline", [
+                {"participantId": 300 * 100 + i, "price": 100 + i * 10} for i in range(9)
+            ]),
+        ]
+
+        raw = matchups_to_raw([main, child], markets, fetched_at="2026-06-29T00:00:00Z")
+
+        match = raw["raw_payload"]["matches"][0]
+        half_full_markets = [m for m in match["markets"] if m["market_type"] == "half_time_full_time"]
+        self.assertEqual(len(half_full_markets), 1)
+        self.assertEqual(
+            half_full_markets[0]["odds"],
+            {
+                "home_home": 100,
+                "home_draw": 110,
+                "home_away": 120,
+                "draw_home": 130,
+                "draw_draw": 140,
+                "draw_away": 150,
+                "away_home": 160,
+                "away_draw": 170,
+                "away_away": 180,
+            },
+        )
 
     def test_output_schema(self):
         main = _main_matchup(100, "Brazil", "Japan")
