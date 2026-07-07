@@ -24,6 +24,10 @@ MARKET_TYPE_ALIASES = {
     "total_goals": "total_goals",
     "exact_total_goals": "total_goals",
     "total_goals_bucket": "total_goals",
+    "bqc": "half_full",
+    "half_full": "half_full",
+    "htft": "half_full",
+    "half_time_full_time": "half_full",
 }
 
 
@@ -32,12 +36,17 @@ def normalize_pair(
     market_raw: dict[str, Any],
     *,
     max_start_delta_minutes: int = 30,
+    start_after: str | None = None,
+    start_before: str | None = None,
     team_aliases: dict[str, list[str]] | None = None,
 ) -> dict[str, Any]:
     source_errors = _validate_sources(sporttery_raw, market_raw)
     alias_lookup = _build_alias_lookup(team_aliases if team_aliases is not None else _load_default_team_aliases())
     sporttery_rows = _extract_matches(sporttery_raw)
     market_rows = _extract_matches(market_raw)
+    schedule_window = _schedule_window(start_after, start_before)
+    sporttery_rows, sporttery_filtered = _filter_by_start_window(sporttery_rows, schedule_window)
+    market_rows, market_filtered = _filter_by_start_window(market_rows, schedule_window)
     snapshot_integrity = _snapshot_integrity(sporttery_rows, market_rows)
     used_market_indexes: set[int] = set()
     matches: list[dict[str, Any]] = []
@@ -81,9 +90,39 @@ def normalize_pair(
             "errors": source_errors,
         },
         "snapshot_integrity": snapshot_integrity,
+        "schedule_window": {
+            "start_after": start_after,
+            "start_before": start_before,
+            "sporttery_filtered": sporttery_filtered,
+            "market_filtered": market_filtered,
+        },
         "matches": matches,
         "unmatched": unmatched,
     }
+
+
+def _schedule_window(start_after: str | None, start_before: str | None) -> tuple[Any, Any]:
+    if start_after and start_before and parse_iso_datetime(start_after) >= parse_iso_datetime(start_before):
+        raise ValueError("start_after must be earlier than start_before")
+    return (
+        parse_iso_datetime(start_after) if start_after else None,
+        parse_iso_datetime(start_before) if start_before else None,
+    )
+
+
+def _filter_by_start_window(rows: list[dict[str, Any]], window: tuple[Any, Any]) -> tuple[list[dict[str, Any]], int]:
+    start_after, start_before = window
+    if start_after is None and start_before is None:
+        return rows, 0
+    kept = []
+    for row in rows:
+        start_time = parse_iso_datetime(str(row["start_time"]))
+        if start_after is not None and start_time < start_after:
+            continue
+        if start_before is not None and start_time >= start_before:
+            continue
+        kept.append(row)
+    return kept, len(rows) - len(kept)
 
 
 def _extract_matches(raw: dict[str, Any]) -> list[dict[str, Any]]:
@@ -254,18 +293,22 @@ def _merge_markets(
         indexed_market = market_by_key.get(key)
         sporttery_odds = sporttery_market.get("odds", {})
         matched_outcomes = sorted(str(outcome) for outcome in sporttery_odds)
+        partial_reason = None
         if not indexed_market and key[0] == "total_goals":
             indexed_market = _partial_total_goals_market(key, sporttery_market, market_snapshots)
             if indexed_market:
+                _, partial_market = indexed_market
+                matched_outcomes = _shared_total_goals_outcomes(sporttery_market, partial_market)
+                sporttery_odds = {outcome: sporttery_odds[outcome] for outcome in matched_outcomes}
+                partial_reason = "total_goals_tail_not_equivalent"
                 unmatched.append(
                     {
                         "source": "sporttery,market",
                         "match": sporttery_match,
                         "market": sporttery_market,
-                        "reason": "total_goals_tail_not_equivalent",
+                        "reason": partial_reason,
                     }
                 )
-                continue
         if not indexed_market:
             unmatched.append(
                 {
@@ -298,6 +341,7 @@ def _merge_markets(
                 },
                 "handicap": sporttery_market.get("handicap"),
                 "matched_outcomes": matched_outcomes,
+                "partial_market_reason": partial_reason,
                 "matched_status": "matched",
                 "match_confidence": confidence,
                 "sporttery": {
@@ -324,6 +368,8 @@ def _snapshot_integrity(sporttery_rows: list[dict[str, Any]], market_rows: list[
         errors.append("market_snapshot_incomplete: sporttery has hhad but Pinnacle has no european_handicap")
     if sporttery_counts.get("ttg", 0) and not market_counts.get("exact_total_goals", 0):
         errors.append("market_snapshot_incomplete: sporttery has ttg but Pinnacle has no exact_total_goals")
+    if sporttery_counts.get("bqc", 0) and not market_counts.get("half_time_full_time", 0):
+        errors.append("market_snapshot_incomplete: sporttery has bqc but Pinnacle has no half_time_full_time")
     return {
         "is_usable": not errors,
         "errors": errors,

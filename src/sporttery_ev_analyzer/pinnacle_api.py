@@ -134,9 +134,10 @@ def _build_markets(
     for child in child_by_parent.get(matchup.get("id"), []):
         special = child.get("special") or {}
         description = special.get("description", "")
+        description_key = _description_key(description)
         prices = _moneyline_prices(child.get("id"), markets_by_matchup)
         child_participants = child.get("participants", [])
-        if description.startswith("3-Way Handicap"):
+        if description_key.startswith("3-way handicap"):
             handicap_str = _handicap_from_description(description)
             if handicap_str is None:
                 continue
@@ -145,11 +146,17 @@ def _build_markets(
                 markets_out.append(
                     {"market_type": "european_handicap", "handicap": handicap_str, "odds": odds}
                 )
-        elif description == "Exact Total Goals":
+        elif description_key == "exact total goals":
             odds = _map_total_goals_prices(prices, child_participants)
             if odds:
                 markets_out.append(
                     {"market_type": "exact_total_goals", "handicap": "", "odds": odds}
+                )
+        elif description_key in {"half time / full time", "half time full time", "half-time/full-time"}:
+            odds = _map_half_full_prices(prices, child_participants, home_name, away_name)
+            if odds:
+                markets_out.append(
+                    {"market_type": "half_time_full_time", "handicap": "", "odds": odds}
                 )
 
     return markets_out
@@ -172,6 +179,10 @@ def _map_1x2_prices(prices: list[dict[str, Any]]) -> dict[str, Any] | None:
             "away": by_designation["away"],
         }
     return None
+
+
+def _description_key(description: str) -> str:
+    return re.sub(r"\s+", " ", str(description).strip()).casefold()
 
 
 def _handicap_from_description(description: str) -> str | None:
@@ -222,3 +233,42 @@ def _map_total_goals_prices(
         for price in prices
         if price.get("participantId") in pid_to_name
     }
+
+
+def _map_half_full_prices(
+    prices: list[dict[str, Any]],
+    child_participants: list[dict[str, Any]],
+    home_name: str,
+    away_name: str,
+) -> dict[str, Any]:
+    pid_to_name = {p["id"]: p.get("name", "") for p in child_participants if "id" in p}
+    odds: dict[str, Any] = {}
+    for price in prices:
+        name = pid_to_name.get(price.get("participantId"))
+        if not name:
+            continue
+        outcome = _half_full_outcome_key(name, home_name, away_name)
+        if outcome:
+            odds[outcome] = price["price"]
+    return odds
+
+
+def _half_full_outcome_key(name: str, home_name: str, away_name: str) -> str | None:
+    parts = [part.strip() for part in re.split(r"\s*/\s*|\s+-\s+", name, maxsplit=1)]
+    if len(parts) != 2:
+        return None
+    first = _half_full_side(parts[0], home_name, away_name)
+    second = _half_full_side(parts[1], home_name, away_name)
+    if first is None or second is None:
+        return None
+    return f"{first}_{second}"
+
+
+def _half_full_side(text: str, home_name: str, away_name: str) -> str | None:
+    if text == home_name:
+        return "home"
+    if text == away_name:
+        return "away"
+    if text == "Draw":
+        return "draw"
+    return None

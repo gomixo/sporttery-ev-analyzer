@@ -43,6 +43,66 @@ class NormalizationTests(unittest.TestCase):
         self.assertEqual(normalized["matches"][0]["match_id"], "M001")
         self.assertEqual(normalized["unmatched"], [])
 
+    def test_start_window_filters_both_sources_before_matching(self):
+        sporttery = {
+            "source": "sporttery",
+            "fetched_at": "2026-06-25T10:00:00+00:00",
+            "raw_payload": {
+                "matches": [
+                    {
+                        "match_id": "M001",
+                        "source_match_id": "SP001",
+                        "home_team": "Alpha FC",
+                        "away_team": "Beta United",
+                        "start_time": "2026-06-26T12:00:00+08:00",
+                        "markets": [{"market_type": "1x2", "handicap": "", "odds": {"home": 2.0, "draw": 3.0, "away": 3.5}}],
+                    },
+                    {
+                        "match_id": "M002",
+                        "source_match_id": "SP002",
+                        "home_team": "Gamma City",
+                        "away_team": "Delta Town",
+                        "start_time": "2026-06-27T12:00:00+08:00",
+                        "markets": [{"market_type": "1x2", "handicap": "", "odds": {"home": 2.1, "draw": 3.1, "away": 3.6}}],
+                    },
+                ]
+            },
+        }
+        market = {
+            "source": "pinnacle",
+            "fetched_at": "2026-06-25T10:01:00+00:00",
+            "raw_payload": {
+                "matches": [
+                    {
+                        "source_match_id": "PN001",
+                        "home_team": "Alpha FC",
+                        "away_team": "Beta United",
+                        "start_time": "2026-06-26T12:05:00+08:00",
+                        "markets": [{"market_type": "1x2", "handicap": "", "odds": {"home": 1.9, "draw": 3.2, "away": 4.0}}],
+                    },
+                    {
+                        "source_match_id": "PN002",
+                        "home_team": "Gamma City",
+                        "away_team": "Delta Town",
+                        "start_time": "2026-06-27T12:05:00+08:00",
+                        "markets": [{"market_type": "1x2", "handicap": "", "odds": {"home": 2.0, "draw": 3.3, "away": 3.7}}],
+                    },
+                ]
+            },
+        }
+
+        normalized = normalize_pair(
+            sporttery,
+            market,
+            max_start_delta_minutes=10,
+            start_after="2026-06-26T00:00:00+08:00",
+            start_before="2026-06-27T00:00:00+08:00",
+        )
+
+        self.assertEqual([match["match_id"] for match in normalized["matches"]], ["M001"])
+        self.assertEqual(normalized["schedule_window"]["sporttery_filtered"], 1)
+        self.assertEqual(normalized["schedule_window"]["market_filtered"], 1)
+
     def test_time_delta_mismatch_emits_timezone_diagnostic(self):
         """球队名匹配但 start_time 偏差超阈值时（如北京时间误标 Z），应报 possible_timezone_mismatch。
 
@@ -113,6 +173,27 @@ class NormalizationTests(unittest.TestCase):
 
         self.assertEqual(len(normalized["matches"]), 1)
         self.assertEqual(normalized["matches"][0]["market_type"], "total_goals")
+
+    def test_half_full_matches_equivalent_half_time_full_time_market(self):
+        odds = {
+            "home_home": 3.0,
+            "home_draw": 13.0,
+            "home_away": 28.0,
+            "draw_home": 5.0,
+            "draw_draw": 4.8,
+            "draw_away": 7.0,
+            "away_home": 22.0,
+            "away_draw": 13.0,
+            "away_away": 4.5,
+        }
+        sporttery = _raw_match("Alpha FC", "Beta United", "bqc", "", odds, source="sporttery")
+        market = _raw_match("Alpha FC", "Beta United", "half_time_full_time", "", odds, source="pinnacle")
+
+        normalized = normalize_pair(sporttery, market, max_start_delta_minutes=10)
+
+        self.assertEqual(len(normalized["matches"]), 1)
+        self.assertEqual(normalized["matches"][0]["market_type"], "half_full")
+        self.assertEqual(normalized["matches"][0]["source_market_types"], {"sporttery": "bqc", "market": "half_time_full_time"})
 
     def test_odds_history_uses_latest_published_row(self):
         sporttery = _raw_match("日本", "瑞典", "had", "", {"home": 1.64, "draw": 3.52, "away": 4.25}, source="sporttery")
@@ -221,7 +302,7 @@ class NormalizationTests(unittest.TestCase):
         self.assertEqual(normalized["matches"][0]["market_type"], "1x2")
         self.assertEqual(normalized["unmatched"], [])
 
-    def test_total_goals_tail_mismatch_is_not_calculable(self):
+    def test_total_goals_tail_mismatch_keeps_shared_exact_buckets(self):
         sporttery = _raw_match(
             "Alpha FC",
             "Beta United",
@@ -241,7 +322,11 @@ class NormalizationTests(unittest.TestCase):
 
         normalized = normalize_pair(sporttery, market, max_start_delta_minutes=10)
 
-        self.assertEqual(normalized["matches"], [])
+        self.assertEqual(len(normalized["matches"]), 1)
+        self.assertEqual(normalized["matches"][0]["market_type"], "total_goals")
+        self.assertEqual(normalized["matches"][0]["matched_outcomes"], ["0", "1", "2", "3", "4", "5"])
+        self.assertEqual(sorted(normalized["matches"][0]["sporttery"]["odds"]), ["0", "1", "2", "3", "4", "5"])
+        self.assertEqual(normalized["matches"][0]["partial_market_reason"], "total_goals_tail_not_equivalent")
         self.assertTrue(normalized["snapshot_integrity"]["is_usable"])
         self.assertTrue(any(item["reason"] == "total_goals_tail_not_equivalent" for item in normalized["unmatched"]))
 
@@ -272,6 +357,29 @@ class NormalizationTests(unittest.TestCase):
         self.assertFalse(normalized["snapshot_integrity"]["is_usable"])
         self.assertEqual(normalized["snapshot_integrity"]["market_type_counts"], {"1x2": 1})
         self.assertTrue(any("market_snapshot_incomplete" in error for error in normalized["snapshot_integrity"]["errors"]))
+
+    def test_snapshot_integrity_flags_missing_pinnacle_half_full(self):
+        sporttery = {
+            "source": "sporttery",
+            "fetched_at": "2026-06-25T10:00:00+00:00",
+            "raw_payload": {
+                "matches": [
+                    {
+                        "source_match_id": "SP001",
+                        "home_team": "Alpha FC",
+                        "away_team": "Beta United",
+                        "start_time": "2026-06-25T12:00:00+00:00",
+                        "markets": [{"market_type": "bqc", "handicap": "", "odds": {"home_home": 3.0, "draw_draw": 4.0}}],
+                    }
+                ]
+            },
+        }
+        market = _raw_match("Alpha FC", "Beta United", "1x2", "", {"home": 1.9, "draw": 3.2, "away": 4.0}, source="pinnacle")
+
+        normalized = normalize_pair(sporttery, market, max_start_delta_minutes=10)
+
+        self.assertFalse(normalized["snapshot_integrity"]["is_usable"])
+        self.assertTrue(any("sporttery has bqc" in error for error in normalized["snapshot_integrity"]["errors"]))
 
     def test_snapshot_integrity_does_not_block_per_match_missing_equivalent_market(self):
         sporttery = {

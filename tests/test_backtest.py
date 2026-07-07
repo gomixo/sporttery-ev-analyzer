@@ -84,10 +84,18 @@ class BacktestTests(unittest.TestCase):
         self.assertEqual(output["summary"]["EV >= -5.0%"]["closing"]["bets"], 3)
         self.assertEqual(output["summary"]["EV >= -5.0%"]["closing"]["match_count"], 3)
         self.assertEqual(output["summary"]["EV >= -5.0%"]["closing"]["wins"], 3)
+        self.assertEqual(output["market_summary"]["total_goals"]["EV >= -5.0%"]["rolling"]["bets"], 1)
+        self.assertAlmostEqual(output["market_summary"]["total_goals"]["EV >= -5.0%"]["rolling"]["roi"], 2.5)
         self.assertEqual(len(output["unsettled"]), 1)
+        self.assertEqual(output["coverage_summary"]["required_match_count"], 4)
+        self.assertEqual(output["coverage_summary"]["settled_ft_match_count"], 3)
+        self.assertEqual(output["coverage_summary"]["missing_ft_match_count"], 1)
         markdown = render_markdown(output)
+        self.assertIn("## 赛果覆盖", markdown)
         self.assertIn("## 投注场次列表", markdown)
         self.assertIn("## 命中比赛", markdown)
+        self.assertIn("## 按玩法回测", markdown)
+        self.assertIn("| proportional | total_goals | EV >= -5.0% | 滚动投注 | 1 | 1 | 2.50 | 250.00% |", markdown)
         self.assertIn("Alpha vs Beta", markdown)
         self.assertIn("| 2026-06-25T11:00:00+00:00 | Alpha vs Beta | 2-1 | 2 | 2 |", markdown)
         self.assertIn("| 2026-06-25T10:00:00+00:00 | Total vs Goals | 4-3 | 1 | 1 |", markdown)
@@ -116,6 +124,15 @@ class BacktestTests(unittest.TestCase):
         self.assertEqual(output["summary"]["EV >= -5.0%"]["rolling"]["bets"], 0)
         self.assertEqual(output["method_accuracy"]["shin"]["EV >= -5.0%"]["rolling"]["bets"], 1)
         self.assertEqual(output["method_accuracy"]["power"]["EV >= -5.0%"]["rolling"]["bets"], 0)
+        self.assertEqual(output["method_summary"]["shin"]["EV >= -5.0%"]["rolling"]["bets"], 1)
+        self.assertEqual(output["method_summary"]["shin"]["EV >= -5.0%"]["rolling"]["profit"], 1.0)
+        self.assertEqual(output["method_market_summary"]["shin"]["1x2"]["EV >= -5.0%"]["rolling"]["bets"], 1)
+        self.assertEqual(output["method_summary"]["power"]["EV >= -5.0%"]["rolling"]["bets"], 0)
+        markdown = render_markdown(output)
+        self.assertIn("## ShinEV / 指数EV 回测", markdown)
+        self.assertIn("| method | threshold | scope | bets | matches | wins | winning_matches | success_rate | profit | roi |", markdown)
+        self.assertIn("| shin | EV >= -5.0% |", markdown)
+        self.assertIn("| power | EV >= -5.0% |", markdown)
 
     def test_closing_uses_canonical_team_names_for_same_match(self):
         with TemporaryDirectory() as tmp:
@@ -172,6 +189,7 @@ class BacktestTests(unittest.TestCase):
         self.assertEqual(closing["wins"], 1)
         self.assertEqual(closing["matches"][0]["options"], "handicap_3way -1 away(0.75%); handicap_3way -1 draw(2.80%)")
         self.assertEqual(closing["winning_matches"][0]["winning_options"], "handicap_3way -1 away(0.75%)")
+        self.assertEqual(closing["winning_matches"][0]["profit"], 1.44)
 
     def test_excluded_market_types_do_not_count_as_bets(self):
         with TemporaryDirectory() as tmp:
@@ -199,6 +217,89 @@ class BacktestTests(unittest.TestCase):
         self.assertEqual(closing["bets"], 1)
         self.assertEqual(closing["wins"], 1)
         self.assertEqual(closing["matches"][0]["options"], "1x2 draw(-1.00%)")
+
+    def test_half_full_settles_when_half_time_scores_exist(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            reports = root / "analysis"
+            reports.mkdir()
+            results = root / "results.json"
+            results.write_text(
+                json.dumps(
+                    [
+                        {
+                            "homeTeam": "Alpha",
+                            "awayTeam": "Beta",
+                            "homeScore": 2,
+                            "awayScore": 1,
+                            "homeHalfScore": 0,
+                            "awayHalfScore": 0,
+                            "status": "FT",
+                        }
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            report = _report("2026-06-25T11:00:00+00:00", [_row("A", "Alpha", "Beta", "half_full", "draw_home", -0.01, odds=5.0)])
+            (reports / "2026-06-25_110000_ev_report.json").write_text(json.dumps(report), encoding="utf-8")
+
+            output = backtest(reports, results, team_aliases={"alpha": ["Alpha"], "beta": ["Beta"]})
+
+        closing = output["summary"]["EV >= -5.0%"]["closing"]
+        self.assertEqual(closing["bets"], 1)
+        self.assertEqual(closing["wins"], 1)
+        self.assertEqual(output["unsettled"], [])
+
+    def test_half_full_without_half_time_scores_stays_unsettled(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            reports = root / "analysis"
+            reports.mkdir()
+            results = root / "results.json"
+            results.write_text(
+                json.dumps([{"homeTeam": "Alpha", "awayTeam": "Beta", "homeScore": 2, "awayScore": 1, "status": "FT"}]),
+                encoding="utf-8",
+            )
+            report = _report("2026-06-25T11:00:00+00:00", [_row("A", "Alpha", "Beta", "half_full", "draw_home", -0.01, odds=5.0)])
+            (reports / "2026-06-25_110000_ev_report.json").write_text(json.dumps(report), encoding="utf-8")
+
+            output = backtest(reports, results, team_aliases={"alpha": ["Alpha"], "beta": ["Beta"]})
+
+        self.assertEqual(output["summary"]["EV >= -5.0%"]["closing"]["bets"], 0)
+        self.assertEqual(output["unsettled"][0]["reason"], "missing_half_time_score")
+        self.assertEqual(output["coverage_summary"]["missing_half_time_match_count"], 1)
+
+    def test_start_window_filters_report_rows(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            reports = root / "analysis"
+            reports.mkdir()
+            results = root / "results.json"
+            results.write_text(
+                json.dumps(
+                    [
+                        {"homeTeam": "Alpha", "awayTeam": "Beta", "homeScore": 2, "awayScore": 1, "status": "FT"},
+                        {"homeTeam": "Late", "awayTeam": "Game", "homeScore": 1, "awayScore": 0, "status": "FT"},
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            rows = [
+                _row("A", "Alpha", "Beta", "1x2", "home", 0.01),
+                {**_row("L", "Late", "Game", "1x2", "home", 0.01), "start_time": "2026-06-26T00:00:00+00:00"},
+            ]
+            (reports / "2026-06-25_110000_ev_report.json").write_text(json.dumps(_report("2026-06-25T11:00:00+00:00", rows)), encoding="utf-8")
+
+            output = backtest(
+                reports,
+                results,
+                team_aliases={"alpha": ["Alpha"], "beta": ["Beta"], "late": ["Late"], "game": ["Game"]},
+                start_before="2026-06-26T00:00:00+00:00",
+            )
+
+        self.assertEqual(output["summary"]["EV >= 0.0%"]["rolling"]["bets"], 1)
+        self.assertEqual(output["coverage_summary"]["required_match_count"], 1)
+        self.assertEqual(output["bets"][0]["home_team"], "Alpha")
 
 
 if __name__ == "__main__":

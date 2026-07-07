@@ -7,7 +7,7 @@ from typing import Any
 from .io_utils import parse_iso_datetime, read_json, utc_now_iso
 from .normalization import _build_alias_lookup, _canon_team
 
-DEFAULT_THRESHOLDS = (-0.05, -0.025)
+DEFAULT_THRESHOLDS = (0.0, -0.025, -0.05)
 
 
 def backtest(
@@ -18,6 +18,8 @@ def backtest(
     team_aliases: dict[str, list[str]] | None = None,
     thresholds: tuple[float, ...] = DEFAULT_THRESHOLDS,
     excluded_market_types: tuple[str, ...] = (),
+    start_after: str | None = None,
+    start_before: str | None = None,
 ) -> dict[str, Any]:
     generated_at = utc_now_iso()
     reports_dir = Path(reports_dir)
@@ -27,14 +29,20 @@ def backtest(
     main_reports = _load_reports(reports_dir.glob("*_ev_report.json"))
     rerun_reports = {path.name: report for path, report in _load_reports(rerun_dir.glob("*_ev_report.json"))}
 
-    proportional_bets, unsettled = _collect_bets(main_reports, results, alias_lookup, "proportional")
+    proportional_bets, unsettled = _collect_bets(main_reports, results, alias_lookup, "proportional", start_after, start_before)
     proportional_bets = _exclude_market_types(proportional_bets, excluded_market_types)
+    unsettled = _exclude_market_types(unsettled, excluded_market_types)
     method_accuracy = {}
+    method_summary = {}
+    method_bets_by_name = {}
     for method in ("shin", "power"):
         method_reports = [(path, rerun_reports.get(path.name, report)) for path, report in main_reports]
-        method_bets, method_unsettled = _collect_bets(method_reports, results, alias_lookup, method)
+        method_bets, method_unsettled = _collect_bets(method_reports, results, alias_lookup, method, start_after, start_before)
         method_bets = _exclude_market_types(method_bets, excluded_market_types)
+        method_unsettled = _exclude_market_types(method_unsettled, excluded_market_types)
+        method_bets_by_name[method] = method_bets
         method_accuracy[method] = _method_accuracy(method_bets, method_unsettled, thresholds)
+        method_summary[method] = _method_summary(method_bets, thresholds)
 
     return {
         "generated_at": generated_at,
@@ -44,6 +52,8 @@ def backtest(
             "rerun_dir": str(rerun_dir),
             "thresholds": list(thresholds),
             "excluded_market_types": list(excluded_market_types),
+            "start_after": start_after,
+            "start_before": start_before,
             "stake_per_bet": 1.0,
             "bet_type": "single_equal_stake",
         },
@@ -66,6 +76,10 @@ def backtest(
             for threshold in thresholds
         },
         "method_accuracy": method_accuracy,
+        "method_summary": method_summary,
+        "market_summary": _market_summary(proportional_bets, thresholds),
+        "method_market_summary": {method: _market_summary(method_bets, thresholds) for method, method_bets in method_bets_by_name.items()},
+        "coverage_summary": _coverage_summary(proportional_bets, unsettled),
         "bets": proportional_bets,
         "unsettled": unsettled,
     }
@@ -78,7 +92,12 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"- 生成时间：{report['generated_at']}",
         f"- 比分文件：{report['parameters']['results_path']}",
         f"- 已载入完赛比分：{report['results_source']['ft_matches']}",
-        "- 投注口径：滚动投注每场每快照最多 1 注；临场投注每场最多 1 注；每注等额 1 单位；不含串关、不含自动下注",
+        f"- 回测窗口：{report['parameters'].get('start_after') or '不限'} ~ {report['parameters'].get('start_before') or '不限'}",
+        "- 投注口径：EV >= 0 是真实正 EV 口径；负阈值只用于观察。每注等额 1 单位；不含串关、不含自动下注。",
+        "",
+        "## 赛果覆盖",
+        "",
+        _coverage_lines(report.get("coverage_summary", {})),
         "",
         "## 比例 EV 回测",
         "",
@@ -104,22 +123,38 @@ def render_markdown(report: dict[str, Any]) -> str:
     lines.extend(
         [
             "",
-            "## ShinEV / 指数EV 命中率",
+            "## ShinEV / 指数EV 回测",
             "",
-            "| 方法 | 策略 | 口径 | 投注项数 | 比赛场数 | 命中投注项 | 命中比赛数 | 成功率 |",
-            "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |",
+            "| method | threshold | scope | bets | matches | wins | winning_matches | success_rate | profit | roi |",
+            "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
         ]
     )
-    for method, thresholds in report["method_accuracy"].items():
+    for method, thresholds in report["method_summary"].items():
         for threshold, scopes in thresholds.items():
             for scope_name, summary in scopes.items():
-                if scope_name == "unsettled":
-                    continue
                 lines.append(
                     f"| {method} | {threshold} | {_scope_label(scope_name)} | {summary['bets']} | "
                     f"{summary['match_count']} | {summary['wins']} | {summary['winning_match_count']} | "
-                    f"{_format_percent(summary['success_rate'])} |"
+                    f"{_format_percent(summary['success_rate'])} | {summary['profit']:.2f} | {_format_percent(summary['roi'])} |"
                 )
+
+    lines.extend(
+        [
+            "",
+            "## 按玩法回测",
+            "",
+            "| 方法 | 玩法 | 策略 | 口径 | 投注项数 | 命中投注项 | 净收益 | ROI |",
+            "| --- | --- | --- | --- | ---: | ---: | ---: | ---: |",
+        ]
+    )
+    for method, market_summary in {"proportional": report["market_summary"], **report["method_market_summary"]}.items():
+        for market_type, thresholds in market_summary.items():
+            for threshold, scopes in thresholds.items():
+                for scope_name, summary in scopes.items():
+                    lines.append(
+                        f"| {method} | {market_type} | {threshold} | {_scope_label(scope_name)} | {summary['bets']} | "
+                        f"{summary['wins']} | {summary['profit']:.2f} | {_format_percent(summary['roi'])} |"
+                    )
 
     lines.extend(
         [
@@ -127,10 +162,12 @@ def render_markdown(report: dict[str, Any]) -> str:
             "## 未结算",
             "",
             f"- 未结算投注行：{len(report.get('unsettled', []))}",
-            "- 原因包括比分缺失、非 FT、队名无法匹配或玩法无法结算；这些行不进入成功率和 ROI 分母。",
+            "- 这些行不进入成功率和 ROI 分母。",
             "",
         ]
     )
+    for reason, count in report.get("coverage_summary", {}).get("unsettled_reason_counts", {}).items():
+        lines.append(f"- {reason}: {count}")
     return "\n".join(lines)
 
 
@@ -158,9 +195,20 @@ def _load_results(path: str | Path, alias_lookup: dict[str, str]) -> dict[tuple[
         results[key] = {
             "home_score": home_score,
             "away_score": away_score,
+            "home_half_score": _first_int(row, ("homeHalfScore", "halfHomeScore", "homeHtScore", "htHomeScore")),
+            "away_half_score": _first_int(row, ("awayHalfScore", "halfAwayScore", "awayHtScore", "htAwayScore")),
             "source": row,
         }
     return results
+
+
+def _first_int(row: dict[str, Any], names: tuple[str, ...]) -> int | None:
+    for name in names:
+        try:
+            return int(row[name])
+        except (KeyError, TypeError, ValueError):
+            continue
+    return None
 
 
 def _collect_bets(
@@ -168,12 +216,16 @@ def _collect_bets(
     results: dict[tuple[str, str], dict[str, Any]],
     alias_lookup: dict[str, str],
     method: str,
+    start_after: str | None = None,
+    start_before: str | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     bets = []
     unsettled = []
     for path, report in reports:
         snapshot_at = _snapshot_at(path, report)
         for row in report.get("single_ev", []):
+            if not _in_window(row.get("start_time"), start_after, start_before):
+                continue
             ev = _row_ev(row, method)
             if ev is None:
                 continue
@@ -195,11 +247,19 @@ def _collect_bets(
                 "ev": ev,
             }
             if result is None:
-                unsettled.append({**base, "reason": "missing_ft_result"})
+                unsettled.append({**base, "has_ft_result": False, "reason": "missing_ft_result"})
                 continue
-            outcome = _settled_outcome(row, result["home_score"], result["away_score"])
+            outcome = _settled_outcome(row, result)
             if outcome is None:
-                unsettled.append({**base, "reason": "unsupported_market_or_outcome"})
+                unsettled.append(
+                    {
+                        **base,
+                        "home_score": result["home_score"],
+                        "away_score": result["away_score"],
+                        "has_ft_result": True,
+                        "reason": _unsettled_reason(row, result),
+                    }
+                )
                 continue
             win = row.get("outcome") == outcome
             odds = float(row["sporttery_odds"])
@@ -209,6 +269,7 @@ def _collect_bets(
                     "home_score": result["home_score"],
                     "away_score": result["away_score"],
                     "settled_outcome": outcome,
+                    "has_ft_result": True,
                     "win": win,
                     "stake": 1.0,
                     "return": odds if win else 0.0,
@@ -216,6 +277,25 @@ def _collect_bets(
                 }
             )
     return bets, unsettled
+
+
+def _in_window(start_time: Any, start_after: str | None, start_before: str | None) -> bool:
+    if not start_after and not start_before:
+        return True
+    if not start_time:
+        return False
+    value = parse_iso_datetime(str(start_time))
+    if start_after and value < parse_iso_datetime(start_after):
+        return False
+    if start_before and value >= parse_iso_datetime(start_before):
+        return False
+    return True
+
+
+def _unsettled_reason(row: dict[str, Any], result: dict[str, Any]) -> str:
+    if row.get("market_type") == "half_full" and (result.get("home_half_score") is None or result.get("away_half_score") is None):
+        return "missing_half_time_score"
+    return "unsupported_market_or_outcome"
 
 
 def _row_ev(row: dict[str, Any], method: str) -> float | None:
@@ -245,8 +325,10 @@ def _snapshot_at(path: Path, report: dict[str, Any]) -> str:
         return str(report.get("generated_at") or path.stat().st_mtime)
 
 
-def _settled_outcome(row: dict[str, Any], home_score: int, away_score: int) -> str | None:
+def _settled_outcome(row: dict[str, Any], result: dict[str, Any]) -> str | None:
     market_type = row.get("market_type")
+    home_score = int(result["home_score"])
+    away_score = int(result["away_score"])
     if market_type == "1x2":
         return _three_way(home_score, away_score)
     if market_type == "handicap_3way":
@@ -264,6 +346,12 @@ def _settled_outcome(row: dict[str, Any], home_score: int, away_score: int) -> s
             except ValueError:
                 return None
         return str(total)
+    if market_type == "half_full":
+        home_half = result.get("home_half_score")
+        away_half = result.get("away_half_score")
+        if home_half is None or away_half is None:
+            return None
+        return f"{_three_way(home_half, away_half)}_{_three_way(home_score, away_score)}"
     return None
 
 
@@ -305,7 +393,8 @@ def _summarize(bets: list[dict[str, Any]]) -> dict[str, Any]:
     wins = sum(1 for bet in bets if bet["win"])
     count = len(bets)
     matches = _match_groups(bets)
-    winning_matches = _match_groups([bet for bet in bets if bet["win"]])
+    winning_keys = {bet["canonical_match_key"] for bet in bets if bet["win"]}
+    winning_matches = [match for match in matches if match["canonical_match_key"] in winning_keys]
     return {
         "bets": count,
         "wins": wins,
@@ -371,6 +460,24 @@ def _method_accuracy(
     }
 
 
+def _method_summary(bets: list[dict[str, Any]], thresholds: tuple[float, ...]) -> dict[str, Any]:
+    return {
+        _threshold_label(threshold): {
+            "rolling": _summarize(_filter_bets(bets, threshold)),
+            "closing": _summarize(_latest_outcome_bets(_filter_bets(bets, threshold))),
+        }
+        for threshold in thresholds
+    }
+
+
+def _market_summary(bets: list[dict[str, Any]], thresholds: tuple[float, ...]) -> dict[str, Any]:
+    market_types = sorted({str(bet.get("market_type") or "unknown") for bet in bets})
+    return {
+        market_type: _method_summary([bet for bet in bets if str(bet.get("market_type") or "unknown") == market_type], thresholds)
+        for market_type in market_types
+    }
+
+
 def _latest_outcome_bets(bets: list[dict[str, Any]]) -> list[dict[str, Any]]:
     latest = {}
     for bet in bets:
@@ -394,6 +501,35 @@ def _accuracy(bets: list[dict[str, Any]]) -> dict[str, Any]:
         "winning_match_count": summary["winning_match_count"],
         "success_rate": summary["success_rate"],
     }
+
+
+def _coverage_summary(bets: list[dict[str, Any]], unsettled: list[dict[str, Any]]) -> dict[str, Any]:
+    rows = bets + unsettled
+    required = {row["canonical_match_key"] for row in rows}
+    missing_ft = {row["canonical_match_key"] for row in unsettled if row.get("reason") == "missing_ft_result"}
+    missing_ht = {row["canonical_match_key"] for row in unsettled if row.get("reason") == "missing_half_time_score"}
+    half_full = {row["canonical_match_key"] for row in rows if row.get("market_type") == "half_full"}
+    reason_counts: dict[str, int] = {}
+    for row in unsettled:
+        reason = str(row.get("reason") or "unknown")
+        reason_counts[reason] = reason_counts.get(reason, 0) + 1
+    return {
+        "required_match_count": len(required),
+        "settled_ft_match_count": len(required - missing_ft),
+        "missing_ft_match_count": len(missing_ft),
+        "half_full_match_count": len(half_full),
+        "missing_half_time_match_count": len(missing_ht),
+        "unsettled_reason_counts": reason_counts,
+    }
+
+
+def _coverage_lines(summary: dict[str, Any]) -> str:
+    return (
+        f"- 需结算比赛：{summary.get('required_match_count', 0)}；"
+        f"已有 FT：{summary.get('settled_ft_match_count', 0)}；"
+        f"缺 FT：{summary.get('missing_ft_match_count', 0)}；"
+        f"半全场缺半场比分：{summary.get('missing_half_time_match_count', 0)}"
+    )
 
 
 def _threshold_label(threshold: float) -> str:

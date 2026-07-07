@@ -2,10 +2,11 @@ from __future__ import annotations
 
 from datetime import timedelta
 from itertools import combinations
+from math import prod
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from .calculations import combo_ev, fractional_kelly_stake_ratio, remove_margin_all_methods, single_ev, validate_decimal_odds
+from .calculations import fractional_kelly_stake_ratio, remove_margin_all_methods, single_ev, validate_decimal_odds
 from .io_utils import parse_iso_datetime, utc_now_iso
 from .sources import validate_source_names
 
@@ -15,6 +16,7 @@ def analyze(
     *,
     ev_threshold: float = 0.0,
     combo_ev_threshold: float = 0.08,
+    combo_sizes: tuple[int, ...] = (2,),
     kelly_fraction: float = 0.1,
     max_source_delta_minutes: int = 180,
     max_data_age_minutes: int = 240,
@@ -23,6 +25,7 @@ def analyze(
     parameters = {
         "ev_threshold": ev_threshold,
         "combo_ev_threshold": combo_ev_threshold,
+        "combo_sizes": list(combo_sizes),
         "kelly_fraction": kelly_fraction,
         "max_source_delta_minutes": max_source_delta_minutes,
         "max_data_age_minutes": max_data_age_minutes,
@@ -71,7 +74,7 @@ def analyze(
         try:
             sporttery_odds = _float_odds(match["sporttery"]["odds"])
             market_odds = _float_odds(match["market"]["odds"])
-            _validate_same_outcomes(sporttery_odds, market_odds)
+            _validate_outcomes(sporttery_odds, market_odds, allow_extra_market=bool(match.get("partial_market_reason")))
             margin_methods = remove_margin_all_methods(market_odds)
             if margin_methods["proportional"]["status"] != "ok":
                 raise ValueError(margin_methods["proportional"]["error"])
@@ -88,7 +91,8 @@ def analyze(
                     _data_quality_warning(match, f"{method_name} margin removal failed: {margin_methods[method_name]['error']}")
                 )
 
-        for outcome, probability in fair_probabilities.items():
+        for outcome in sporttery_odds:
+            probability = fair_probabilities[outcome]
             ev = single_ev(probability, sporttery_odds[outcome])
             singles.append(
                 {
@@ -96,8 +100,10 @@ def analyze(
                     "home_team": match.get("home_team"),
                     "away_team": match.get("away_team"),
                     "start_time": match.get("start_time"),
+                    "event_key": _event_key(match),
                     "market_type": match.get("market_type"),
                     "handicap": match.get("handicap"),
+                    "partial_market_reason": match.get("partial_market_reason"),
                     "outcome": outcome,
                     "sporttery_odds": sporttery_odds[outcome],
                     "market_odds": market_odds[outcome],
@@ -123,13 +129,15 @@ def analyze(
         )
 
     positive_singles = [item for item in singles if item["single_ev"] > ev_threshold and item["single_ev"] > 0.0]
-    combos = _build_combos(positive_singles, combo_ev_threshold, kelly_fraction)
-    conclusion = "存在可复核的正 EV 2 串 1 候选" if combos else "无法配对，建议空仓"
+    combos = _build_combos(positive_singles, combo_ev_threshold, combo_sizes, kelly_fraction)
+    conclusion = "存在可复核的正 EV 串关候选" if combos else "无法配对，建议空仓"
+    review_summary = _review_summary(normalized.get("unmatched", []), skipped, data_quality_warnings)
 
     return {
         "report_status": "ok",
         "generated_at": generated_at,
         "inputs": normalized.get("inputs", {}),
+        "schedule_window": normalized.get("schedule_window", {}),
         "source_validation": source_validation,
         "snapshot_integrity": snapshot_integrity,
         "freshness": freshness,
@@ -141,6 +149,16 @@ def analyze(
         "unmatched": normalized.get("unmatched", []),
         "skipped": skipped,
         "data_quality_warnings": data_quality_warnings,
+        "review_summary": review_summary,
+        "agent_summary": _agent_summary(
+            "ok",
+            conclusion,
+            singles,
+            positive_singles,
+            combos,
+            review_summary,
+            _manual_review_details(normalized.get("matches", []), normalized.get("unmatched", [])),
+        ),
         "risks": risks,
     }
 
@@ -161,6 +179,36 @@ def render_markdown(report: dict[str, Any]) -> str:
     lines.extend(f"- {error}" for error in source_errors)
     if not source_errors:
         lines.append("- 无数据源错误。")
+
+    agent_summary = report.get("agent_summary", {})
+    lines.extend(
+        [
+            "",
+            "## Agent 摘要",
+            "",
+            f"- 可计算明细：{agent_summary.get('single_ev_count')}",
+            f"- 正 EV 单项：{agent_summary.get('positive_single_count')}",
+            f"- 串关候选：{agent_summary.get('combo_count')}",
+            f"- 需要人工复核：{agent_summary.get('review_required')}",
+            f"- 人工复核原因：{_format_review_reasons(agent_summary.get('manual_review_reasons'))}",
+            f"- 人工复核明细：{_format_review_reasons(agent_summary.get('manual_review_details'))}",
+            f"- 最优单项：{_format_summary_item(agent_summary.get('top_positive_single'), 'single_ev')}",
+            f"- 最优串关：{_format_summary_item(agent_summary.get('top_combo'), 'combo_ev')}",
+        ]
+    )
+
+    schedule_window = report.get("schedule_window", {})
+    lines.extend(
+        [
+            "",
+            "## schedule_window",
+            "",
+            f"- start_after: {schedule_window.get('start_after')}",
+            f"- start_before: {schedule_window.get('start_before')}",
+            f"- sporttery_filtered: {schedule_window.get('sporttery_filtered')}",
+            f"- market_filtered: {schedule_window.get('market_filtered')}",
+        ]
+    )
 
     integrity = report.get("snapshot_integrity", {})
     integrity_errors = integrity.get("errors", [])
@@ -240,15 +288,15 @@ def render_markdown(report: dict[str, Any]) -> str:
     else:
         lines.append("无正 EV 单项。")
 
-    lines.extend(["", "## 2 串 1 候选（主算法：比例去水）", ""])
+    lines.extend(["", "## 串关候选（主算法：比例去水）", ""])
     combos = report.get("combo_candidates", [])
     if combos:
-        lines.append("| 组合 | 组合赔率 | 组合 EV | 分数凯利资金比例 |")
-        lines.append("| --- | ---: | ---: | ---: |")
+        lines.append("| 串关 | 组合 | 组合赔率 | 组合 EV | 分数凯利资金比例 |")
+        lines.append("| ---: | --- | ---: | ---: | ---: |")
         for combo in combos:
             name = " + ".join(f"{leg['home_team']} vs {leg['away_team']} {leg['outcome']}" for leg in combo["legs"])
             lines.append(
-                f"| {name} | {combo['combo_odds']:.3f} | {_format_percent(combo['combo_ev'])} | {_format_percent(combo['stake_ratio'])} |"
+                f"| {combo['combo_size']} 串 1 | {name} | {combo['combo_odds']:.3f} | {_format_percent(combo['combo_ev'])} | {_format_percent(combo['stake_ratio'])} |"
             )
     else:
         lines.append("无法配对，建议空仓。")
@@ -257,6 +305,10 @@ def render_markdown(report: dict[str, Any]) -> str:
     lines.append(f"- 无法匹配项：{len(report.get('unmatched', []))}")
     lines.append(f"- 跳过项：{len(report.get('skipped', []))}")
     lines.extend(["", "## 数据质量警告", ""])
+    review_summary = report.get("review_summary", {})
+    lines.append(f"- unmatched_reason_counts: {_format_counts(review_summary.get('unmatched_reason_counts', {}))}")
+    lines.append(f"- skipped_reason_counts: {_format_counts(review_summary.get('skipped_reason_counts', {}))}")
+    lines.append(f"- warning_reason_counts: {_format_counts(review_summary.get('warning_reason_counts', {}))}")
     warnings = report.get("data_quality_warnings", [])
     if warnings:
         lines.append("| 比赛 | 玩法 | 盘口 | 来源 | 原因 |")
@@ -289,10 +341,12 @@ def _blocked_report(
     blocked_reason = reason or "数据时间差过大或时间戳缺失，停止分析，建议空仓并人工复核。"
     if source_validation and not source_validation.get("is_usable", True):
         blocked_reason = "数据源不符合要求，必须使用官方竞彩与 Pinnacle，停止分析。"
+    review_summary = _review_summary(normalized.get("unmatched", []), skipped or [], data_quality_warnings or [])
     return {
         "report_status": "blocked",
         "generated_at": generated_at,
         "inputs": normalized.get("inputs", {}),
+        "schedule_window": normalized.get("schedule_window", {}),
         "source_validation": source_validation or _source_validation(normalized),
         "snapshot_integrity": _snapshot_integrity(normalized),
         "freshness": freshness,
@@ -304,6 +358,8 @@ def _blocked_report(
         "unmatched": normalized.get("unmatched", []),
         "skipped": skipped or [],
         "data_quality_warnings": data_quality_warnings or [],
+        "review_summary": review_summary,
+        "agent_summary": _agent_summary("blocked", blocked_reason, [], [], [], review_summary, []),
         "risks": risks,
     }
 
@@ -347,6 +403,76 @@ def _data_quality_warning(match: dict[str, Any], reason: str) -> dict[str, Any]:
         "handicap": match.get("handicap"),
         "source": "sporttery,market",
         "reason": reason,
+    }
+
+
+def _review_summary(
+    unmatched: list[dict[str, Any]],
+    skipped: list[dict[str, Any]],
+    warnings: list[dict[str, Any]],
+) -> dict[str, dict[str, int]]:
+    return {
+        "unmatched_reason_counts": _reason_counts(unmatched),
+        "skipped_reason_counts": _reason_counts(skipped),
+        "warning_reason_counts": _reason_counts(warnings),
+    }
+
+
+def _reason_counts(rows: list[dict[str, Any]]) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for row in rows:
+        reason = str(row.get("reason") or "unknown")
+        counts[reason] = counts.get(reason, 0) + 1
+    return counts
+
+
+def _agent_summary(
+    status: str,
+    conclusion: str,
+    singles: list[dict[str, Any]],
+    positives: list[dict[str, Any]],
+    combos: list[dict[str, Any]],
+    review_summary: dict[str, dict[str, int]],
+    manual_review_details: list[str],
+) -> dict[str, Any]:
+    return {
+        "report_status": status,
+        "conclusion": conclusion,
+        "single_ev_count": len(singles),
+        "positive_single_count": len(positives),
+        "combo_count": len(combos),
+        "review_required": status != "ok" or any(review_summary.get(name) for name in ("unmatched_reason_counts", "skipped_reason_counts", "warning_reason_counts")),
+        "manual_review_reasons": _manual_review_reasons(status, review_summary),
+        "manual_review_details": manual_review_details,
+        "top_positive_single": _compact_single(max(positives, key=lambda item: item["single_ev"], default=None)),
+        "top_combo": _compact_combo(combos[0] if combos else None),
+    }
+
+
+def _compact_single(item: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not item:
+        return None
+    return {
+        "match_id": item.get("match_id"),
+        "match": f"{item.get('home_team')} vs {item.get('away_team')}",
+        "market_type": item.get("market_type"),
+        "handicap": item.get("handicap"),
+        "outcome": item.get("outcome"),
+        "sporttery_odds": item.get("sporttery_odds"),
+        "fair_probability": item.get("fair_probability"),
+        "single_ev": item.get("single_ev"),
+    }
+
+
+def _compact_combo(combo: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not combo:
+        return None
+    return {
+        "combo_size": combo.get("combo_size"),
+        "combo_odds": combo.get("combo_odds"),
+        "combo_probability": combo.get("combo_probability"),
+        "combo_ev": combo.get("combo_ev"),
+        "legs": [_compact_single(leg) for leg in combo.get("legs", [])],
     }
 
 
@@ -410,9 +536,14 @@ def _float_odds(odds: dict[str, Any]) -> dict[str, float]:
     return converted
 
 
-def _validate_same_outcomes(first: dict[str, float], second: dict[str, float]) -> None:
-    if set(first) != set(second):
-        raise ValueError(f"outcome mismatch: sporttery={sorted(first)} market={sorted(second)}")
+def _validate_outcomes(sporttery_odds: dict[str, float], market_odds: dict[str, float], *, allow_extra_market: bool = False) -> None:
+    sporttery_outcomes = set(sporttery_odds)
+    market_outcomes = set(market_odds)
+    if sporttery_outcomes == market_outcomes:
+        return
+    if allow_extra_market and sporttery_outcomes < market_outcomes:
+        return
+    raise ValueError(f"outcome mismatch: sporttery={sorted(sporttery_outcomes)} market={sorted(market_outcomes)}")
 
 
 def _method_comparison(
@@ -438,25 +569,44 @@ def _method_comparison(
 def _build_combos(
     positive_singles: list[dict[str, Any]],
     combo_ev_threshold: float,
+    combo_sizes: tuple[int, ...],
     kelly_fraction: float,
 ) -> list[dict[str, Any]]:
     combos: list[dict[str, Any]] = []
-    for first, second in combinations(positive_singles, 2):
-        if first["match_id"] == second["match_id"]:
-            continue
-        expected_value = combo_ev(first["single_ev"], second["single_ev"])
-        if expected_value < combo_ev_threshold:
-            continue
-        combo_odds = first["sporttery_odds"] * second["sporttery_odds"]
-        combos.append(
-            {
-                "legs": [first, second],
-                "combo_odds": combo_odds,
-                "combo_ev": expected_value,
-                "stake_ratio": fractional_kelly_stake_ratio(expected_value, combo_odds, kelly_fraction),
-            }
-        )
+    for size in sorted(set(combo_sizes)):
+        if size < 2:
+            raise ValueError("combo_sizes must be at least 2")
+        for legs in combinations(positive_singles, size):
+            if _has_same_event(legs):
+                continue
+            combo_odds = prod(leg["sporttery_odds"] for leg in legs)
+            combo_probability = prod(leg["fair_probability"] for leg in legs)
+            expected_value = single_ev(combo_probability, combo_odds)
+            if expected_value < combo_ev_threshold:
+                continue
+            combos.append(
+                {
+                    "combo_size": size,
+                    "legs": list(legs),
+                    "combo_odds": combo_odds,
+                    "combo_probability": combo_probability,
+                    "combo_ev": expected_value,
+                    "stake_ratio": fractional_kelly_stake_ratio(expected_value, combo_odds, kelly_fraction),
+                }
+            )
     return sorted(combos, key=lambda item: item["combo_ev"], reverse=True)
+
+
+def _event_key(item: dict[str, Any]) -> str:
+    return "|".join(str(item.get(name) or "") for name in ("home_team", "away_team", "start_time"))
+
+
+def _same_event(first: dict[str, Any], second: dict[str, Any]) -> bool:
+    return str(first.get("match_id")) == str(second.get("match_id")) or _event_key(first) == _event_key(second)
+
+
+def _has_same_event(legs: tuple[dict[str, Any], ...]) -> bool:
+    return any(_same_event(first, second) for first, second in combinations(legs, 2))
 
 
 def _format_percent(value: Any) -> str:
@@ -499,3 +649,72 @@ def _format_counts(counts: Any) -> str:
     if not isinstance(counts, dict) or not counts:
         return "无"
     return ", ".join(f"{key}={counts[key]}" for key in sorted(counts))
+
+
+def _manual_review_reasons(status: str, review_summary: dict[str, dict[str, int]]) -> list[str]:
+    reasons = []
+    if status != "ok":
+        reasons.append("report_blocked")
+    for group in ("unmatched_reason_counts", "skipped_reason_counts", "warning_reason_counts"):
+        for reason, count in sorted(review_summary.get(group, {}).items()):
+            reasons.append(f"{reason}={count}")
+    return reasons
+
+
+def _manual_review_details(matches: list[dict[str, Any]], unmatched: list[dict[str, Any]]) -> list[str]:
+    details = []
+    for match in matches:
+        if match.get("partial_market_reason") != "total_goals_tail_not_equivalent":
+            continue
+        original = _find_unmatched_total_goals(match, unmatched)
+        sporttery_odds = (original or {}).get("odds") or match.get("sporttery", {}).get("odds", {})
+        market_odds = match.get("market", {}).get("odds", {})
+        shared = sorted(set(map(str, match.get("sporttery", {}).get("odds", {}))) & set(map(str, market_odds)), key=_outcome_sort_key)
+        details.append(
+            f"{match.get('home_team')} vs {match.get('away_team')} total_goals tail mismatch: "
+            f"Sporttery={_format_odds_keys(sporttery_odds)}; Pinnacle={_format_odds_keys(market_odds)}; "
+            f"calculated={','.join(shared) or 'none'}; skipped={_format_tail_diff(sporttery_odds, market_odds, shared)}"
+        )
+    return details
+
+
+def _find_unmatched_total_goals(match: dict[str, Any], unmatched: list[dict[str, Any]]) -> dict[str, Any] | None:
+    for row in unmatched:
+        if row.get("reason") != "total_goals_tail_not_equivalent":
+            continue
+        row_match = row.get("match", {})
+        if row_match.get("source_match_id") == match.get("source_match_ids", {}).get("sporttery"):
+            return row.get("market")
+    return None
+
+
+def _format_odds_keys(odds: Any) -> str:
+    if not isinstance(odds, dict):
+        return "none"
+    return ",".join(f"{key}@{odds[key]}" for key in sorted(map(str, odds), key=_outcome_sort_key))
+
+
+def _format_tail_diff(sporttery_odds: Any, market_odds: Any, shared: list[str]) -> str:
+    sporttery_keys = set(map(str, sporttery_odds)) if isinstance(sporttery_odds, dict) else set()
+    market_keys = set(map(str, market_odds)) if isinstance(market_odds, dict) else set()
+    skipped = sorted((sporttery_keys | market_keys) - set(shared), key=_outcome_sort_key)
+    return ",".join(skipped) if skipped else "none"
+
+
+def _outcome_sort_key(outcome: str) -> tuple[int, str]:
+    number = str(outcome).rstrip("+")
+    return (int(number), str(outcome)) if number.isdigit() else (999, str(outcome))
+
+
+def _format_review_reasons(reasons: Any) -> str:
+    if not isinstance(reasons, list) or not reasons:
+        return "无"
+    return ", ".join(str(reason) for reason in reasons)
+
+
+def _format_summary_item(item: Any, ev_field: str) -> str:
+    if not isinstance(item, dict):
+        return "无"
+    if ev_field == "combo_ev":
+        return f"{item.get('combo_size')} 串 1 / EV {_format_percent(item.get('combo_ev'))}"
+    return f"{item.get('match')} / {item.get('market_type')} {item.get('outcome')} / EV {_format_percent(item.get(ev_field))}"
