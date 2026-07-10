@@ -28,20 +28,18 @@ def backtest(
     results = _load_results(results_path, alias_lookup)
     main_reports = _load_reports(reports_dir.glob("*_ev_report.json"))
     rerun_reports = {path.name: report for path, report in _load_reports(rerun_dir.glob("*_ev_report.json"))}
+    unique_team_pairs = _unique_team_pairs(main_reports, alias_lookup)
 
-    proportional_bets, unsettled = _collect_bets(main_reports, results, alias_lookup, "proportional", start_after, start_before)
+    proportional_bets, unsettled = _collect_bets(main_reports, results, alias_lookup, unique_team_pairs, "proportional", start_after, start_before)
     proportional_bets = _exclude_market_types(proportional_bets, excluded_market_types)
     unsettled = _exclude_market_types(unsettled, excluded_market_types)
-    method_accuracy = {}
     method_summary = {}
     method_bets_by_name = {}
     for method in ("shin", "power"):
         method_reports = [(path, rerun_reports.get(path.name, report)) for path, report in main_reports]
-        method_bets, method_unsettled = _collect_bets(method_reports, results, alias_lookup, method, start_after, start_before)
+        method_bets, _ = _collect_bets(method_reports, results, alias_lookup, unique_team_pairs, method, start_after, start_before)
         method_bets = _exclude_market_types(method_bets, excluded_market_types)
-        method_unsettled = _exclude_market_types(method_unsettled, excluded_market_types)
         method_bets_by_name[method] = method_bets
-        method_accuracy[method] = _method_accuracy(method_bets, method_unsettled, thresholds)
         method_summary[method] = _method_summary(method_bets, thresholds)
 
     return {
@@ -68,14 +66,6 @@ def backtest(
             }
             for threshold in thresholds
         },
-        "selected_bets": {
-            _threshold_label(threshold): {
-                "rolling": _rolling_bets(proportional_bets, threshold),
-                "closing": _closing_bets(proportional_bets, threshold),
-            }
-            for threshold in thresholds
-        },
-        "method_accuracy": method_accuracy,
         "method_summary": method_summary,
         "market_summary": _market_summary(proportional_bets, thresholds),
         "method_market_summary": {method: _market_summary(method_bets, thresholds) for method, method_bets in method_bets_by_name.items()},
@@ -180,7 +170,7 @@ def _load_reports(paths) -> list[tuple[Path, dict[str, Any]]]:
     return reports
 
 
-def _load_results(path: str | Path, alias_lookup: dict[str, str]) -> dict[tuple[str, str], dict[str, Any]]:
+def _load_results(path: str | Path, alias_lookup: dict[str, str]) -> dict[tuple[str, str, str], dict[str, Any]]:
     rows = read_json(path)
     results = {}
     for row in rows:
@@ -191,7 +181,9 @@ def _load_results(path: str | Path, alias_lookup: dict[str, str]) -> dict[tuple[
             away_score = int(row["awayScore"])
         except (KeyError, TypeError, ValueError):
             continue
-        key = (_canon_team(row.get("homeTeam"), alias_lookup), _canon_team(row.get("awayTeam"), alias_lookup))
+        key = _event_key(row.get("homeTeam"), row.get("awayTeam"), row.get("startTime"), alias_lookup)
+        if key in results:
+            raise ValueError(f"duplicate result identity: {'|'.join(key)}")
         results[key] = {
             "home_score": home_score,
             "away_score": away_score,
@@ -211,10 +203,25 @@ def _first_int(row: dict[str, Any], names: tuple[str, ...]) -> int | None:
     return None
 
 
+def _event_key(home: Any, away: Any, start_time: Any, alias_lookup: dict[str, str]) -> tuple[str, str, str]:
+    start = parse_iso_datetime(str(start_time)).astimezone(timezone.utc).isoformat() if start_time else ""
+    return (_canon_team(home, alias_lookup), _canon_team(away, alias_lookup), start)
+
+
+def _unique_team_pairs(reports: list[tuple[Path, dict[str, Any]]], alias_lookup: dict[str, str]) -> set[tuple[str, str]]:
+    starts: dict[tuple[str, str], set[str]] = {}
+    for _, report in reports:
+        for row in report.get("single_ev", []):
+            key = _event_key(row.get("home_team"), row.get("away_team"), row.get("start_time"), alias_lookup)
+            starts.setdefault(key[:2], set()).add(key[2])
+    return {pair for pair, values in starts.items() if len(values) == 1}
+
+
 def _collect_bets(
     reports: list[tuple[Path, dict[str, Any]]],
-    results: dict[tuple[str, str], dict[str, Any]],
+    results: dict[tuple[str, str, str], dict[str, Any]],
     alias_lookup: dict[str, str],
+    unique_team_pairs: set[tuple[str, str]],
     method: str,
     start_after: str | None = None,
     start_before: str | None = None,
@@ -229,8 +236,10 @@ def _collect_bets(
             ev = _row_ev(row, method)
             if ev is None:
                 continue
-            key = (_canon_team(row.get("home_team"), alias_lookup), _canon_team(row.get("away_team"), alias_lookup))
+            key = _event_key(row.get("home_team"), row.get("away_team"), row.get("start_time"), alias_lookup)
             result = results.get(key)
+            if result is None and key[:2] in unique_team_pairs:
+                result = results.get((*key[:2], ""))
             base = {
                 "report_file": str(path),
                 "snapshot_at": snapshot_at,
@@ -246,6 +255,9 @@ def _collect_bets(
                 "sporttery_odds": row.get("sporttery_odds"),
                 "ev": ev,
             }
+            if not row.get("start_time") or parse_iso_datetime(snapshot_at) >= parse_iso_datetime(str(row["start_time"])):
+                unsettled.append({**base, "has_ft_result": result is not None, "reason": "snapshot_at_or_after_kickoff"})
+                continue
             if result is None:
                 unsettled.append({**base, "has_ft_result": False, "reason": "missing_ft_result"})
                 continue
@@ -322,7 +334,9 @@ def _snapshot_at(path: Path, report: dict[str, Any]) -> str:
         stem = path.name.removesuffix("_ev_report.json")
         return datetime.strptime(stem, "%Y-%m-%d_%H%M%S").replace(tzinfo=timezone.utc).isoformat()
     except ValueError:
-        return str(report.get("generated_at") or path.stat().st_mtime)
+        if report.get("generated_at"):
+            return parse_iso_datetime(str(report["generated_at"])).isoformat()
+        return datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).isoformat()
 
 
 def _settled_outcome(row: dict[str, Any], result: dict[str, Any]) -> str | None:
@@ -379,11 +393,11 @@ def _rolling_bets(bets: list[dict[str, Any]], threshold: float) -> list[dict[str
 
 
 def _closing_bets(bets: list[dict[str, Any]], threshold: float) -> list[dict[str, Any]]:
-    return _latest_outcome_bets(_filter_bets(bets, threshold))
+    return _filter_bets(_latest_outcome_bets(bets), threshold)
 
 
-def _match_key(bet: dict[str, Any]) -> tuple[Any, Any, Any]:
-    return (bet.get("canonical_match_key"),)
+def _match_key(bet: dict[str, Any]) -> str:
+    return str(bet.get("canonical_match_key"))
 
 
 def _summarize(bets: list[dict[str, Any]]) -> dict[str, Any]:
@@ -445,26 +459,11 @@ def _option_summary(bets: list[dict[str, Any]]) -> str:
     return "; ".join(parts)
 
 
-def _method_accuracy(
-    bets: list[dict[str, Any]],
-    unsettled: list[dict[str, Any]],
-    thresholds: tuple[float, ...],
-) -> dict[str, Any]:
-    return {
-        _threshold_label(threshold): {
-            "rolling": _accuracy(_filter_bets(bets, threshold)),
-            "closing": _accuracy(_latest_outcome_bets(_filter_bets(bets, threshold))),
-            "unsettled": len([row for row in unsettled if row["ev"] >= threshold]),
-        }
-        for threshold in thresholds
-    }
-
-
 def _method_summary(bets: list[dict[str, Any]], thresholds: tuple[float, ...]) -> dict[str, Any]:
     return {
         _threshold_label(threshold): {
             "rolling": _summarize(_filter_bets(bets, threshold)),
-            "closing": _summarize(_latest_outcome_bets(_filter_bets(bets, threshold))),
+            "closing": _summarize(_closing_bets(bets, threshold)),
         }
         for threshold in thresholds
     }
@@ -492,21 +491,11 @@ def _latest_outcome_bets(bets: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return list(latest.values())
 
 
-def _accuracy(bets: list[dict[str, Any]]) -> dict[str, Any]:
-    summary = _summarize(bets)
-    return {
-        "bets": summary["bets"],
-        "wins": summary["wins"],
-        "match_count": summary["match_count"],
-        "winning_match_count": summary["winning_match_count"],
-        "success_rate": summary["success_rate"],
-    }
-
-
 def _coverage_summary(bets: list[dict[str, Any]], unsettled: list[dict[str, Any]]) -> dict[str, Any]:
     rows = bets + unsettled
     required = {row["canonical_match_key"] for row in rows}
-    missing_ft = {row["canonical_match_key"] for row in unsettled if row.get("reason") == "missing_ft_result"}
+    settled_ft = {row["canonical_match_key"] for row in rows if row.get("has_ft_result")}
+    missing_ft = required - settled_ft
     missing_ht = {row["canonical_match_key"] for row in unsettled if row.get("reason") == "missing_half_time_score"}
     half_full = {row["canonical_match_key"] for row in rows if row.get("market_type") == "half_full"}
     reason_counts: dict[str, int] = {}
@@ -515,7 +504,7 @@ def _coverage_summary(bets: list[dict[str, Any]], unsettled: list[dict[str, Any]
         reason_counts[reason] = reason_counts.get(reason, 0) + 1
     return {
         "required_match_count": len(required),
-        "settled_ft_match_count": len(required - missing_ft),
+        "settled_ft_match_count": len(settled_ft),
         "missing_ft_match_count": len(missing_ft),
         "half_full_match_count": len(half_full),
         "missing_half_time_match_count": len(missing_ht),

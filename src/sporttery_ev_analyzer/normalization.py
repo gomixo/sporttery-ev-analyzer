@@ -168,6 +168,8 @@ def _input_meta(raw: dict[str, Any]) -> dict[str, Any]:
         "url": raw.get("url"),
         "fetched_at": raw.get("fetched_at"),
         "notes": raw.get("notes"),
+        "input_fingerprints": raw.get("input_fingerprints", []),
+        "capture_fingerprints": raw.get("capture_fingerprints", []),
     }
 
 
@@ -347,6 +349,7 @@ def _merge_markets(
                 "sporttery": {
                     "odds": sporttery_odds,
                     "updated_at": sporttery_market.get("updated_at"),
+                    "sale_status": sporttery_market.get("sale_status") or sporttery_match.get("sale_status"),
                 },
                 "market": {
                     "odds": market_odds,
@@ -363,18 +366,31 @@ def _merge_markets(
 def _snapshot_integrity(sporttery_rows: list[dict[str, Any]], market_rows: list[dict[str, Any]]) -> dict[str, Any]:
     sporttery_counts = _market_type_counts(sporttery_rows)
     market_counts = _market_type_counts(market_rows)
-    errors: list[str] = []
-    if sporttery_counts.get("hhad", 0) and not market_counts.get("european_handicap", 0):
-        errors.append("market_snapshot_incomplete: sporttery has hhad but Pinnacle has no european_handicap")
-    if sporttery_counts.get("ttg", 0) and not market_counts.get("exact_total_goals", 0):
-        errors.append("market_snapshot_incomplete: sporttery has ttg but Pinnacle has no exact_total_goals")
-    if sporttery_counts.get("bqc", 0) and not market_counts.get("half_time_full_time", 0):
-        errors.append("market_snapshot_incomplete: sporttery has bqc but Pinnacle has no half_time_full_time")
+    warnings = [
+        _missing_market_warning(sporttery_type, pinnacle_type)
+        for sporttery_type, pinnacle_type in (
+            ("hhad", "european_handicap"),
+            ("ttg", "exact_total_goals"),
+            ("bqc", "half_time_full_time"),
+        )
+        if sporttery_counts.get(sporttery_type, 0) and not market_counts.get(pinnacle_type, 0)
+    ]
     return {
-        "is_usable": not errors,
-        "errors": errors,
+        "is_usable": True,
+        "is_complete": not warnings,
+        "errors": [],
+        "warnings": warnings,
         "sporttery_market_type_counts": sporttery_counts,
         "market_type_counts": market_counts,
+    }
+
+
+def _missing_market_warning(sporttery_market_type: str, pinnacle_market_type: str) -> dict[str, str]:
+    return {
+        "reason": "pinnacle_market_type_unavailable",
+        "sporttery_market_type": sporttery_market_type,
+        "required_pinnacle_market_type": pinnacle_market_type,
+        "message": f"Sporttery has {sporttery_market_type} but Pinnacle has no {pinnacle_market_type}",
     }
 
 

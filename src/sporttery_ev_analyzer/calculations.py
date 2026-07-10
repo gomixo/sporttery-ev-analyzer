@@ -77,24 +77,6 @@ def single_ev(fair_probability: float, offered_odds: float) -> float:
     return fair_probability * offered_odds - 1
 
 
-def combo_ev(first_ev: float, second_ev: float) -> float:
-    return (1 + first_ev) * (1 + second_ev) - 1
-
-
-def fractional_kelly_stake_ratio(
-    combo_expected_value: float,
-    combo_odds: float,
-    kelly_fraction: float,
-) -> float:
-    if combo_odds <= 1:
-        raise ValueError("combo_odds must be greater than 1")
-    if not 0 <= kelly_fraction <= 1:
-        raise ValueError("kelly_fraction must be between 0 and 1")
-    if combo_expected_value <= 0:
-        return 0.0
-    return kelly_fraction * combo_expected_value / (combo_odds - 1)
-
-
 def _bisect(function, low: float, high: float, *, iterations: int = 80) -> float:
     low_value = function(low)
     high_value = function(high)

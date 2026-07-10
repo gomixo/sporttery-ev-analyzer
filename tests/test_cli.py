@@ -1,6 +1,12 @@
+import json
 import unittest
+from hashlib import sha256
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
-from sporttery_ev_analyzer.cli import DEFAULT_BACKTEST_THRESHOLDS, DEFAULT_RESULTS_PATH, merge_raw_files
+from sporttery_ev_analyzer.cli import DEFAULT_BACKTEST_THRESHOLDS, DEFAULT_RESULTS_PATH, _read_raw, main, merge_raw_files
+from sporttery_ev_analyzer.io_utils import read_json
 
 
 def _raw(source: str, matches, *, fetched_at: str = "2026-06-25T10:00:00+00:00", odds_format=None):
@@ -170,6 +176,35 @@ class MergeRawFilesTests(unittest.TestCase):
 
         self.assertEqual(merged["odds_format"], "american")
         self.assertEqual(len(merged["raw_payload"]["matches"]), 2)
+
+    def test_read_raw_records_exact_input_fingerprint(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "raw.json"
+            payload = b'{"source":"sporttery","raw_payload":{"matches":[]}}'
+            path.write_bytes(payload)
+
+            raw = _read_raw(str(path))
+
+        self.assertEqual(raw["input_fingerprints"][0]["sha256"], sha256(payload).hexdigest())
+
+    def test_map_sporttery_command_preserves_capture_fingerprint(self):
+        row = '''<tr id="list_1"><td>周五<br>1</td><td title="世界杯">世界杯</td><td>07-11<br>03:00</td>
+        <td><span class="vs-left-padding">西班牙</span><span class="vs-right-padding">比利时</span></td>
+        <td></td><td><div class="hadOdds"><span class="oddsItem">1.5</span><span class="oddsItem">3.5</span><span class="oddsItem">5.0</span></div></td></tr>'''
+        with TemporaryDirectory() as tmp:
+            capture_path = Path(tmp) / "capture.json"
+            output_path = Path(tmp) / "raw.json"
+            capture_path.write_text(
+                json.dumps({"url": "https://www.sporttery.cn/jc/jsq/zqspf/", "fetched_at": "2026-07-10T12:00:00+00:00", "raw_payload": {"rows": [row]}}),
+                encoding="utf-8",
+            )
+            expected_hash = sha256(capture_path.read_bytes()).hexdigest()
+            with patch("sys.argv", ["sporttery-ev", "map-sporttery", "--capture", str(capture_path), "--output", str(output_path)]):
+                main()
+            raw = read_json(output_path)
+
+        self.assertEqual(raw["source"], "sporttery_browser")
+        self.assertEqual(raw["capture_fingerprints"][0]["sha256"], expected_hash)
 
 
 if __name__ == "__main__":

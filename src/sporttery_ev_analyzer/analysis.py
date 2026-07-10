@@ -6,7 +6,7 @@ from math import prod
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from .calculations import fractional_kelly_stake_ratio, remove_margin_all_methods, single_ev, validate_decimal_odds
+from .calculations import remove_margin_all_methods, single_ev, validate_decimal_odds
 from .io_utils import parse_iso_datetime, utc_now_iso
 from .sources import validate_source_names
 
@@ -17,16 +17,14 @@ def analyze(
     ev_threshold: float = 0.0,
     combo_ev_threshold: float = 0.08,
     combo_sizes: tuple[int, ...] = (2,),
-    kelly_fraction: float = 0.1,
-    max_source_delta_minutes: int = 180,
-    max_data_age_minutes: int = 240,
+    max_source_delta_minutes: int = 5,
+    max_data_age_minutes: int = 15,
 ) -> dict[str, Any]:
     generated_at = utc_now_iso()
     parameters = {
         "ev_threshold": ev_threshold,
         "combo_ev_threshold": combo_ev_threshold,
         "combo_sizes": list(combo_sizes),
-        "kelly_fraction": kelly_fraction,
         "max_source_delta_minutes": max_source_delta_minutes,
         "max_data_age_minutes": max_data_age_minutes,
     }
@@ -34,6 +32,7 @@ def analyze(
         "本工具只输出分析报告，不自动下注、不提交订单、不联系售票系统。",
         "赔率数据高度依赖时间，实际决策必须人工基于最新数据复核。",
         "Shin/指数去水仅作敏感性对比，不自动替代主算法候选判断。",
+        "串关概率按跨场独立假设计算；未经样本外验证，不输出资金比例。",
     ]
 
     source_validation = _source_validation(normalized)
@@ -71,6 +70,12 @@ def analyze(
     skipped: list[dict[str, Any]] = []
     data_quality_warnings: list[dict[str, Any]] = []
     for match in normalized.get("matches", []):
+        availability_error = _availability_error(match, freshness)
+        if availability_error:
+            warning = _data_quality_warning(match, availability_error)
+            skipped.append(warning)
+            data_quality_warnings.append(warning)
+            continue
         try:
             sporttery_odds = _float_odds(match["sporttery"]["odds"])
             market_odds = _float_odds(match["market"]["odds"])
@@ -109,6 +114,7 @@ def analyze(
                     "market_odds": market_odds[outcome],
                     "sporttery_updated_at": match.get("sporttery", {}).get("updated_at"),
                     "market_updated_at": match.get("market", {}).get("updated_at"),
+                    "pinnacle_implied_probability": probability,
                     "fair_probability": probability,
                     "single_ev": ev,
                     "method_comparison": _method_comparison(margin_methods, sporttery_odds, outcome),
@@ -129,12 +135,16 @@ def analyze(
         )
 
     positive_singles = [item for item in singles if item["single_ev"] > ev_threshold and item["single_ev"] > 0.0]
-    combos = _build_combos(positive_singles, combo_ev_threshold, combo_sizes, kelly_fraction)
+    combos = _build_combos(positive_singles, combo_ev_threshold, combo_sizes)
     conclusion = "存在可复核的正 EV 串关候选" if combos else "无法配对，建议空仓"
-    review_summary = _review_summary(normalized.get("unmatched", []), skipped, data_quality_warnings)
+    completeness = _analysis_completeness(snapshot_integrity, normalized.get("unmatched", []), skipped, data_quality_warnings)
+    review_summary = _review_summary(
+        normalized.get("unmatched", []), skipped, data_quality_warnings, snapshot_integrity.get("warnings", [])
+    )
 
     return {
         "report_status": "ok",
+        "analysis_completeness": completeness,
         "generated_at": generated_at,
         "inputs": normalized.get("inputs", {}),
         "schedule_window": normalized.get("schedule_window", {}),
@@ -157,7 +167,9 @@ def analyze(
             positive_singles,
             combos,
             review_summary,
-            _manual_review_details(normalized.get("matches", []), normalized.get("unmatched", [])),
+            _manual_review_details(normalized.get("matches", []), normalized.get("unmatched", []))
+            + _integrity_warning_details(snapshot_integrity),
+            completeness,
         ),
         "risks": risks,
     }
@@ -168,6 +180,7 @@ def render_markdown(report: dict[str, Any]) -> str:
         "# 竞彩 +EV 分析报告",
         "",
         f"- 报告状态：{report['report_status']}",
+        f"- 分析完整性：{report.get('analysis_completeness') or 'unavailable'}",
         f"- 生成时间：{report['generated_at']}",
         f"- 结论：{report['conclusion']}",
         "",
@@ -187,6 +200,7 @@ def render_markdown(report: dict[str, Any]) -> str:
             "## Agent 摘要",
             "",
             f"- 可计算明细：{agent_summary.get('single_ev_count')}",
+            f"- 分析完整性：{agent_summary.get('analysis_completeness') or 'unavailable'}",
             f"- 正 EV 单项：{agent_summary.get('positive_single_count')}",
             f"- 串关候选：{agent_summary.get('combo_count')}",
             f"- 需要人工复核：{agent_summary.get('review_required')}",
@@ -212,18 +226,28 @@ def render_markdown(report: dict[str, Any]) -> str:
 
     integrity = report.get("snapshot_integrity", {})
     integrity_errors = integrity.get("errors", [])
+    integrity_warnings = integrity.get("warnings", [])
     lines.extend(
         [
             "",
             "## 快照完整性",
             "",
-            f"- 是否通过：{integrity.get('is_usable')}",
+            f"- 可用于已匹配玩法：{integrity.get('is_usable')}",
+            f"- 是否完整：{integrity.get('is_complete')}",
             f"- Pinnacle 玩法计数：{_format_counts(integrity.get('market_type_counts', {}))}",
         ]
     )
     lines.extend(f"- {error}" for error in integrity_errors)
     if not integrity_errors:
         lines.append("- 无快照完整性错误。")
+    if integrity_warnings:
+        lines.extend(
+            f"- 警告：{warning.get('sporttery_market_type')} 需要 {warning.get('required_pinnacle_market_type')}；"
+            f"{warning.get('message')}"
+            for warning in integrity_warnings
+        )
+    else:
+        lines.append("- 无快照完整性警告。")
 
     freshness = report.get("freshness", {})
     lines.extend(
@@ -246,7 +270,7 @@ def render_markdown(report: dict[str, Any]) -> str:
 
     all_items = report.get("single_ev", [])
     if all_items:
-        lines.append("| 比赛 | 玩法 | 盘口 | 选项 | 竞彩赔率 | Pinnacle赔率 | 比例概率 | 比例EV |")
+        lines.append("| 比赛 | 玩法 | 盘口 | 选项 | 竞彩赔率 | Pinnacle赔率 | Pinnacle比例去水隐含概率 | 比例EV |")
         lines.append("| --- | --- | --- | --- | ---: | ---: | ---: | ---: |")
         for item in all_items:
             match_name = f"{item['home_team']} vs {item['away_team']}"
@@ -259,7 +283,7 @@ def render_markdown(report: dict[str, Any]) -> str:
             )
 
         lines.extend(["", "## 辅助去水方法对比（Shin / 指数）", ""])
-        lines.append("| 比赛 | 玩法 | 盘口 | 选项 | Shin概率 | Shin EV | 指数概率 | 指数EV |")
+        lines.append("| 比赛 | 玩法 | 盘口 | 选项 | Pinnacle Shin隐含概率 | Shin EV | Pinnacle指数隐含概率 | 指数EV |")
         lines.append("| --- | --- | --- | --- | ---: | ---: | ---: | ---: |")
         for item in all_items:
             match_name = f"{item['home_team']} vs {item['away_team']}"
@@ -277,7 +301,7 @@ def render_markdown(report: dict[str, Any]) -> str:
     lines.extend(["", "## 正 EV 单项（主算法：比例去水）", ""])
     positives = report.get("positive_single_ev", [])
     if positives:
-        lines.append("| 比赛 | 玩法 | 选项 | 竞彩赔率 | 公允概率 | EV |")
+        lines.append("| 比赛 | 玩法 | 选项 | 竞彩赔率 | Pinnacle去水隐含概率 | EV |")
         lines.append("| --- | --- | --- | ---: | ---: | ---: |")
         for item in positives:
             match_name = f"{item['home_team']} vs {item['away_team']}"
@@ -291,12 +315,12 @@ def render_markdown(report: dict[str, Any]) -> str:
     lines.extend(["", "## 串关候选（主算法：比例去水）", ""])
     combos = report.get("combo_candidates", [])
     if combos:
-        lines.append("| 串关 | 组合 | 组合赔率 | 组合 EV | 分数凯利资金比例 |")
-        lines.append("| ---: | --- | ---: | ---: | ---: |")
+        lines.append("| 串关 | 组合 | 组合赔率 | 组合 EV |")
+        lines.append("| ---: | --- | ---: | ---: |")
         for combo in combos:
             name = " + ".join(f"{leg['home_team']} vs {leg['away_team']} {leg['outcome']}" for leg in combo["legs"])
             lines.append(
-                f"| {combo['combo_size']} 串 1 | {name} | {combo['combo_odds']:.3f} | {_format_percent(combo['combo_ev'])} | {_format_percent(combo['stake_ratio'])} |"
+                f"| {combo['combo_size']} 串 1 | {name} | {combo['combo_odds']:.3f} | {_format_percent(combo['combo_ev'])} |"
             )
     else:
         lines.append("无法配对，建议空仓。")
@@ -309,6 +333,7 @@ def render_markdown(report: dict[str, Any]) -> str:
     lines.append(f"- unmatched_reason_counts: {_format_counts(review_summary.get('unmatched_reason_counts', {}))}")
     lines.append(f"- skipped_reason_counts: {_format_counts(review_summary.get('skipped_reason_counts', {}))}")
     lines.append(f"- warning_reason_counts: {_format_counts(review_summary.get('warning_reason_counts', {}))}")
+    lines.append(f"- snapshot_warning_counts: {_format_counts(review_summary.get('snapshot_warning_counts', {}))}")
     warnings = report.get("data_quality_warnings", [])
     if warnings:
         lines.append("| 比赛 | 玩法 | 盘口 | 来源 | 原因 |")
@@ -341,14 +366,21 @@ def _blocked_report(
     blocked_reason = reason or "数据时间差过大或时间戳缺失，停止分析，建议空仓并人工复核。"
     if source_validation and not source_validation.get("is_usable", True):
         blocked_reason = "数据源不符合要求，必须使用官方竞彩与 Pinnacle，停止分析。"
-    review_summary = _review_summary(normalized.get("unmatched", []), skipped or [], data_quality_warnings or [])
+    integrity = _snapshot_integrity(normalized)
+    review_summary = _review_summary(
+        normalized.get("unmatched", []),
+        skipped or [],
+        data_quality_warnings or [],
+        integrity.get("warnings", []),
+    )
     return {
         "report_status": "blocked",
+        "analysis_completeness": None,
         "generated_at": generated_at,
         "inputs": normalized.get("inputs", {}),
         "schedule_window": normalized.get("schedule_window", {}),
         "source_validation": source_validation or _source_validation(normalized),
-        "snapshot_integrity": _snapshot_integrity(normalized),
+        "snapshot_integrity": integrity,
         "freshness": freshness,
         "parameters": parameters,
         "conclusion": blocked_reason,
@@ -359,7 +391,7 @@ def _blocked_report(
         "skipped": skipped or [],
         "data_quality_warnings": data_quality_warnings or [],
         "review_summary": review_summary,
-        "agent_summary": _agent_summary("blocked", blocked_reason, [], [], [], review_summary, []),
+        "agent_summary": _agent_summary("blocked", blocked_reason, [], [], [], review_summary, [], None),
         "risks": risks,
     }
 
@@ -384,13 +416,46 @@ def _source_validation(normalized: dict[str, Any]) -> dict[str, Any]:
 def _snapshot_integrity(normalized: dict[str, Any]) -> dict[str, Any]:
     integrity = normalized.get("snapshot_integrity")
     if not isinstance(integrity, dict):
-        return {"is_usable": True, "errors": [], "market_type_counts": {}, "sporttery_market_type_counts": {}}
-    errors = [str(error) for error in integrity.get("errors", [])]
+        return {
+            "is_usable": True,
+            "is_complete": True,
+            "errors": [],
+            "warnings": [],
+            "market_type_counts": {},
+            "sporttery_market_type_counts": {},
+        }
+    warnings = [warning for warning in integrity.get("warnings", []) if isinstance(warning, dict)]
+    legacy_warnings: list[dict[str, str]] = []
+    errors = []
+    for error in integrity.get("errors", []):
+        text = str(error)
+        if text.startswith("market_snapshot_incomplete:"):
+            legacy_warnings.append(_legacy_integrity_warning(text))
+        else:
+            errors.append(text)
+    warnings.extend(legacy_warnings)
     return {
-        "is_usable": not errors and bool(integrity.get("is_usable", True)),
+        "is_usable": not errors and (bool(integrity.get("is_usable", True)) or bool(legacy_warnings)),
+        "is_complete": not errors and not warnings and bool(integrity.get("is_complete", True)),
         "errors": errors,
+        "warnings": warnings,
         "market_type_counts": integrity.get("market_type_counts", {}),
         "sporttery_market_type_counts": integrity.get("sporttery_market_type_counts", {}),
+    }
+
+
+def _legacy_integrity_warning(message: str) -> dict[str, str]:
+    mappings = {
+        "european_handicap": "hhad",
+        "exact_total_goals": "ttg",
+        "half_time_full_time": "bqc",
+    }
+    pinnacle_type = next((name for name in mappings if name in message), "unknown")
+    return {
+        "reason": "pinnacle_market_type_unavailable",
+        "sporttery_market_type": mappings.get(pinnacle_type, "unknown"),
+        "required_pinnacle_market_type": pinnacle_type,
+        "message": message.removeprefix("market_snapshot_incomplete: "),
     }
 
 
@@ -410,12 +475,23 @@ def _review_summary(
     unmatched: list[dict[str, Any]],
     skipped: list[dict[str, Any]],
     warnings: list[dict[str, Any]],
+    snapshot_warnings: list[dict[str, Any]] | None = None,
 ) -> dict[str, dict[str, int]]:
     return {
         "unmatched_reason_counts": _reason_counts(unmatched),
         "skipped_reason_counts": _reason_counts(skipped),
         "warning_reason_counts": _reason_counts(warnings),
+        "snapshot_warning_counts": _reason_counts(snapshot_warnings or []),
     }
+
+
+def _analysis_completeness(
+    integrity: dict[str, Any],
+    unmatched: list[dict[str, Any]],
+    skipped: list[dict[str, Any]],
+    warnings: list[dict[str, Any]],
+) -> str:
+    return "partial" if not integrity.get("is_complete", True) or unmatched or skipped or warnings else "complete"
 
 
 def _reason_counts(rows: list[dict[str, Any]]) -> dict[str, int]:
@@ -434,14 +510,16 @@ def _agent_summary(
     combos: list[dict[str, Any]],
     review_summary: dict[str, dict[str, int]],
     manual_review_details: list[str],
+    analysis_completeness: str | None,
 ) -> dict[str, Any]:
     return {
         "report_status": status,
+        "analysis_completeness": analysis_completeness,
         "conclusion": conclusion,
         "single_ev_count": len(singles),
         "positive_single_count": len(positives),
         "combo_count": len(combos),
-        "review_required": status != "ok" or any(review_summary.get(name) for name in ("unmatched_reason_counts", "skipped_reason_counts", "warning_reason_counts")),
+        "review_required": status != "ok" or analysis_completeness == "partial" or any(review_summary.values()),
         "manual_review_reasons": _manual_review_reasons(status, review_summary),
         "manual_review_details": manual_review_details,
         "top_positive_single": _compact_single(max(positives, key=lambda item: item["single_ev"], default=None)),
@@ -459,6 +537,7 @@ def _compact_single(item: dict[str, Any] | None) -> dict[str, Any] | None:
         "handicap": item.get("handicap"),
         "outcome": item.get("outcome"),
         "sporttery_odds": item.get("sporttery_odds"),
+        "pinnacle_implied_probability": item.get("pinnacle_implied_probability", item.get("fair_probability")),
         "fair_probability": item.get("fair_probability"),
         "single_ev": item.get("single_ev"),
     }
@@ -536,6 +615,19 @@ def _float_odds(odds: dict[str, Any]) -> dict[str, float]:
     return converted
 
 
+def _availability_error(match: dict[str, Any], freshness: dict[str, Any]) -> str | None:
+    status = str(match.get("sporttery", {}).get("sale_status") or "").strip().casefold()
+    if status in {"closed", "off_sale", "stopped", "suspended"}:
+        return f"sporttery_market_not_on_sale: {status}"
+    start_time = match.get("start_time")
+    snapshot_times = [freshness.get("sporttery_fetched_at"), freshness.get("market_fetched_at")]
+    if not start_time or any(not value for value in snapshot_times):
+        return "missing_start_or_snapshot_time"
+    if max(parse_iso_datetime(str(value)) for value in snapshot_times) >= parse_iso_datetime(str(start_time)):
+        return "snapshot_at_or_after_kickoff"
+    return None
+
+
 def _validate_outcomes(sporttery_odds: dict[str, float], market_odds: dict[str, float], *, allow_extra_market: bool = False) -> None:
     sporttery_outcomes = set(sporttery_odds)
     market_outcomes = set(market_odds)
@@ -559,6 +651,7 @@ def _method_comparison(
         probability = result["probabilities"][outcome]
         comparison[method_name] = {
             "status": "ok",
+            "pinnacle_implied_probability": probability,
             "fair_probability": probability,
             "single_ev": single_ev(probability, sporttery_odds[outcome]),
             **result["params"],
@@ -570,7 +663,6 @@ def _build_combos(
     positive_singles: list[dict[str, Any]],
     combo_ev_threshold: float,
     combo_sizes: tuple[int, ...],
-    kelly_fraction: float,
 ) -> list[dict[str, Any]]:
     combos: list[dict[str, Any]] = []
     for size in sorted(set(combo_sizes)):
@@ -591,7 +683,7 @@ def _build_combos(
                     "combo_odds": combo_odds,
                     "combo_probability": combo_probability,
                     "combo_ev": expected_value,
-                    "stake_ratio": fractional_kelly_stake_ratio(expected_value, combo_odds, kelly_fraction),
+                    "independence_assumption": True,
                 }
             )
     return sorted(combos, key=lambda item: item["combo_ev"], reverse=True)
@@ -655,7 +747,12 @@ def _manual_review_reasons(status: str, review_summary: dict[str, dict[str, int]
     reasons = []
     if status != "ok":
         reasons.append("report_blocked")
-    for group in ("unmatched_reason_counts", "skipped_reason_counts", "warning_reason_counts"):
+    for group in (
+        "unmatched_reason_counts",
+        "skipped_reason_counts",
+        "warning_reason_counts",
+        "snapshot_warning_counts",
+    ):
         for reason, count in sorted(review_summary.get(group, {}).items()):
             reasons.append(f"{reason}={count}")
     return reasons
@@ -676,6 +773,14 @@ def _manual_review_details(matches: list[dict[str, Any]], unmatched: list[dict[s
             f"calculated={','.join(shared) or 'none'}; skipped={_format_tail_diff(sporttery_odds, market_odds, shared)}"
         )
     return details
+
+
+def _integrity_warning_details(integrity: dict[str, Any]) -> list[str]:
+    return [
+        f"missing market: Sporttery {warning.get('sporttery_market_type')} requires Pinnacle "
+        f"{warning.get('required_pinnacle_market_type')}"
+        for warning in integrity.get("warnings", [])
+    ]
 
 
 def _find_unmatched_total_goals(match: dict[str, Any], unmatched: list[dict[str, Any]]) -> dict[str, Any] | None:
