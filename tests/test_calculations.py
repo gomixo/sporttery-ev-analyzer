@@ -2,8 +2,6 @@ import unittest
 
 from sporttery_ev_analyzer.calculations import (
     american_to_decimal,
-    combo_ev,
-    fractional_kelly_stake_ratio,
     remove_margin_all_methods,
     remove_margin_power,
     remove_margin_proportional,
@@ -56,12 +54,6 @@ class CalculationTests(unittest.TestCase):
         self.assertEqual(round(american_to_decimal(-2705), 6), 1.036969)
         with self.assertRaises(ValueError):
             american_to_decimal(0)
-
-    def test_combo_ev_and_fractional_kelly(self):
-        expected_value = combo_ev(0.05, 0.04)
-
-        self.assertEqual(round(expected_value, 4), 0.092)
-        self.assertEqual(round(fractional_kelly_stake_ratio(expected_value, 4.0, 0.1), 6), 0.003067)
 
 
 if __name__ == "__main__":

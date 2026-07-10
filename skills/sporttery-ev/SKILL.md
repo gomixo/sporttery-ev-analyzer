@@ -15,7 +15,7 @@ Use this skill when analyzing 2026 FIFA World Cup Sporttery odds against Pinnacl
 
 ## Browser-Based Data Acquisition (chrome_devtools)
 
-Because the CLI `fetch-browser` command is a manual capture placeholder, you must use your `chrome_devtools` tools to fetch data from these entry URLs:
+Use a real browser only to save the official page response; deterministic project code maps captured data into the calculable raw schema:
 - **Sporttery**: do NOT use the slow `match_list.php` page (it times out). Use the verified JS calculator pages directly:
   - `https://www.sporttery.cn/jc/jsq/zqspf/` for `had` (win/draw/loss) + `hhad` (handicap win/draw/loss).
   - `https://www.sporttery.cn/jc/jsq/zqzjq/` for `ttg` (total goals).
@@ -26,8 +26,8 @@ Because the CLI `fetch-browser` command is a manual capture placeholder, you mus
 ### Sporttery Acquisition Steps
 1. Open `new_page` and `navigate_page` to the calculator URL above (one page per market type).
 2. Wait for the `.listTr` rows to render.
-3. `evaluate_script` to extract each row's teams, start time, markets, and odds via `innerHTML`.
-4. For `had`, set `handicap` to `""` (empty string), never `"0"`. For `hhad`, preserve the displayed handicap. Sporttery displays start times in Beijing time (`Asia/Shanghai`); convert to UTC (subtract 8h) or tag the offset (`+08:00`) before writing — never append `Z` to an unconverted local wall-clock time. Sporttery dates are always `MM-DD` format (month first); parse as `[MM, DD]` to avoid day/month swap.
+3. Save a capture JSON containing `source`, `url`, timezone-aware `fetched_at`, and `raw_payload.rows`, where `rows` is the array of `.listTr.outerHTML` strings. Do not parse odds or teams in the agent.
+4. Map it with `python -m sporttery_ev_analyzer.cli map-sporttery --capture <capture.json> --output <raw.json>`. The versioned mapper handles teams, Beijing start times, outcome order and unavailable markets; if it rejects changed markup, stop for manual review.
 
 ### Pinnacle Acquisition Steps (JSON API, NOT DOM scraping)
 
@@ -91,7 +91,7 @@ If the API returns no `3-Way Handicap` / `Exact Total Goals` child matchup, do n
 Known tail-bucket mismatch: Pinnacle's last bucket may be `"6+"` while Sporttery `ttg` uses `"7+"`. The normalizer keeps shared exact buckets such as `0` through `5` calculable, uses the full Pinnacle bucket distribution for de-vig, and records `total_goals_tail_not_equivalent`; the non-equivalent tail buckets stay out of EV output. Keep the raw keys as-is, do not rewrite them.
 
 ### Raw Snapshot Naming & Source Values
-- **Sporttery**: Save to `data/raw/YYYY-MM-DD_HHMMSS1_sporttery.json` (where `HHMMSS1` is the actual fetch time) with `"source": "sporttery_browser"`.
+- **Sporttery**: Save the original row-HTML capture and its mapped `data/raw/YYYY-MM-DD_HHMMSS1_sporttery.json`. The mapper sets `"source": "sporttery_browser"`.
 - **Pinnacle**: Save to `data/raw/YYYY-MM-DD_HHMMSS2_pinnacle.json` (where `HHMMSS2` is the actual fetch time, typically different from `HHMMSS1` due to sequential fetching) with `"source": "pinnacle_browser"`.
 
 ## Snapshot JSON Shape
@@ -145,7 +145,7 @@ Market matching requires the same teams, compatible start times, the same handic
 
 ## Expected Data Flow
 
-Once raw snapshots are saved, execute the calculations via the CLI. Market equivalence and odds validation are handled automatically by the Python code. Note that input file timestamps (`HHMMSS1` and `HHMMSS2`) will differ slightly due to sequential fetching.
+Once raw snapshots are saved, execute the calculations via the CLI. Normalize records the path and SHA-256 of every raw input. Keep source captures within five minutes of each other; reports older than 15 minutes are blocked by default.
 
 `--sporttery-raw` and `--market-raw` accept one or more paths. When Sporttery had/hhad, ttg, and bqc are captured on separate pages (`zqspf/`, `zqzjq/`, and `zqbqc/`), pass those files directly; the CLI merges same-match markets before normalization, so no external merge script is needed. Sources and `odds_format` must be consistent across merged files.
 
@@ -177,6 +177,8 @@ Once raw snapshots are saved, execute the calculations via the CLI. Market equiv
 - JSON and Markdown reports preserve `schedule_window` so follow-up agents can verify the intended match-date range and filtered row counts.
 - JSON and Markdown reports include `review_summary` reason counts for unmatched rows, skipped rows, and data-quality warnings.
 - JSON and Markdown reports include `agent_summary`; other agents should read it first for status, counts, top single/combo, and manual-review need.
+- Read `analysis_completeness` separately from `report_status`. `ok + partial` means the listed `single_ev` rows are calculable but one or more requested markets were excluded; disclose every warning and keep `review_required=true`.
+- A missing Pinnacle market is local to that market. Never infer or synthesize it, but continue with other exactly matched markets. `blocked` is reserved for safety failures or zero calculable EV rows.
 - If `total_goals_tail_not_equivalent` occurs, it must appear in `agent_summary.manual_review_reasons` and the Markdown `Agent 摘要`, with `manual_review_details` spelling out Sporttery buckets, Pinnacle buckets, calculated shared buckets, and skipped non-equivalent tail buckets.
 - Do not add a leg to `combo_candidates` just because Shin or power/logarithmic EV is positive.
 - All de-vig calculations use each normalized match's `market.odds`, which must come from validated Pinnacle or `pinnacle_browser` source data.
@@ -187,18 +189,21 @@ Once raw snapshots are saved, execute the calculations via the CLI. Market equiv
 - Before running backtest, decide the exact match window first. Pass `--start-after` and `--start-before` so future or out-of-window rows do not pollute the run.
 - Inspect `data/analysis/*_ev_report.json` and list the matches that need settlement from `single_ev`: `home_team`, `away_team`, `start_time`, and `market_type`.
 - Check `data/raw/match_results.json` first. Fetch only missing completed results, then update that same JSON file; do not duplicate already complete rows.
-- Results JSON must be an array. Each row needs `homeTeam`, `awayTeam`, `homeScore`, `awayScore`, and `status`; only `status: "FT"` rows are settled.
+- Results JSON must be an array. Each row needs `homeTeam`, `awayTeam`, `startTime`, `homeScore`, `awayScore`, and `status`; only `status: "FT"` rows are settled. `startTime` prevents two meetings between the same teams from sharing a result.
 - `half_full` backtests require half-time score fields in the results JSON. Supported field names include `homeHalfScore` / `awayHalfScore`, `halfHomeScore` / `halfAwayScore`, and `htHomeScore` / `htAwayScore`.
 - When reports contain `half_full`, use a results source that provides half-time scores. Never infer half-time scores; missing half-time data must remain unsettled.
 - If half-time scores are missing, `half_full` rows remain unsettled with `missing_half_time_score` and do not enter ROI or success-rate denominators.
 - Use thresholds `0 -0.025 -0.05` unless there is a reason to do otherwise: `0` is the real positive-EV decision view; negative thresholds are only observation windows.
 - Read `coverage_summary` before interpreting ROI. Missing FT or missing half-time scores mean the backtest is incomplete, not that those rows lost.
-- Use `method_summary` to compare proportional, Shin, and power/logarithmic methods by ROI and profit; `method_accuracy` is kept for hit-rate-only checks.
+- Use `method_summary` to compare proportional, Shin, and power/logarithmic methods by ROI and profit.
 - Use `market_summary` and `method_market_summary` to compare ROI by `market_type` before changing thresholds or display priority.
 
 ## Execution Safety Checks
 
-- The CLI will block reports (`report_status = blocked`) if data age exceeds threshold or time delta between snapshots is too large.
+- The CLI blocks reports if data age exceeds 15 minutes or the two captures differ by more than five minutes, unless an explicit historical replay overrides those limits.
+- Markets captured at/after kickoff or explicitly marked closed/off-sale are never calculated. Backtests likewise reject post-kickoff snapshots.
 - 2-leg combination rules are enforced by the CLI: only different-match legs with proportional de-vig EV > 0 are combined.
+- Combo probability uses an explicit cross-match independence assumption. Reports do not output Kelly or any stake ratio until out-of-sample validation supports a money-management policy.
 - Shin or power/logarithmic de-vig failure does not necessarily block the primary report; inspect `data_quality_warnings`, and keep the primary conclusion tied to proportional de-vig.
+- `snapshot_integrity.warnings` do not authorize forced matching. Calculate only normalized matches and report missing market mappings under manual review.
 - If validation blocks or the CLI report status is `blocked`, stop and ask for manual review. Do not attempt to bypass CLI errors using LLM calculations.

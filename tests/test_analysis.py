@@ -1,4 +1,5 @@
 import unittest
+from inspect import signature
 
 from sporttery_ev_analyzer.analysis import analyze, render_markdown
 
@@ -68,6 +69,11 @@ def _single_ev_row(match_id, home_team, ev):
 
 
 class AnalysisTests(unittest.TestCase):
+    def test_live_freshness_defaults_are_strict(self):
+        parameters = signature(analyze).parameters
+        self.assertEqual(parameters["max_source_delta_minutes"].default, 5)
+        self.assertEqual(parameters["max_data_age_minutes"].default, 15)
+
     def test_analyze_builds_only_cross_match_positive_ev_combos(self):
         report = analyze(_normalized(), combo_ev_threshold=0.08, max_data_age_minutes=1000000)
 
@@ -77,6 +83,8 @@ class AnalysisTests(unittest.TestCase):
         self.assertTrue(all(combo["legs"][0]["match_id"] != combo["legs"][1]["match_id"] for combo in report["combo_candidates"]))
         self.assertTrue(all(leg["single_ev"] > 0 for combo in report["combo_candidates"] for leg in combo["legs"]))
         first_combo = report["combo_candidates"][0]
+        self.assertTrue(first_combo["independence_assumption"])
+        self.assertNotIn("stake_ratio", first_combo)
         self.assertAlmostEqual(
             first_combo["combo_ev"],
             first_combo["combo_probability"] * first_combo["combo_odds"] - 1,
@@ -170,6 +178,8 @@ class AnalysisTests(unittest.TestCase):
 
         summary = report["agent_summary"]
         self.assertEqual(summary["report_status"], "ok")
+        self.assertEqual(report["analysis_completeness"], "complete")
+        self.assertEqual(summary["analysis_completeness"], "complete")
         self.assertEqual(summary["single_ev_count"], len(report["single_ev"]))
         self.assertEqual(summary["positive_single_count"], len(report["positive_single_ev"]))
         self.assertEqual(summary["combo_count"], len(report["combo_candidates"]))
@@ -237,6 +247,26 @@ class AnalysisTests(unittest.TestCase):
         self.assertEqual(report["single_ev"], [])
         self.assertEqual(report["combo_candidates"], [])
         self.assertEqual(report["freshness"]["reason"], "source_fetched_at_in_future")
+
+    def test_analyze_skips_snapshot_at_or_after_kickoff(self):
+        normalized = _normalized()
+        normalized["matches"][0]["start_time"] = "2026-06-25T10:01:00+00:00"
+        normalized["matches"] = normalized["matches"][:1]
+
+        report = analyze(normalized, max_data_age_minutes=1000000)
+
+        self.assertEqual(report["report_status"], "blocked")
+        self.assertEqual(report["skipped"][0]["reason"], "snapshot_at_or_after_kickoff")
+
+    def test_analyze_skips_closed_sporttery_market(self):
+        normalized = _normalized()
+        normalized["matches"][0]["sporttery"]["sale_status"] = "closed"
+        normalized["matches"] = normalized["matches"][:1]
+
+        report = analyze(normalized, max_data_age_minutes=1000000)
+
+        self.assertEqual(report["report_status"], "blocked")
+        self.assertEqual(report["skipped"][0]["reason"], "sporttery_market_not_on_sale: closed")
 
     def test_invalid_odds_are_reported_as_data_quality_warnings(self):
         normalized = _normalized()
@@ -316,10 +346,21 @@ class AnalysisTests(unittest.TestCase):
     def test_analyze_blocks_when_no_matches_are_calculable(self):
         normalized = _normalized()
         normalized["matches"] = []
+        normalized["snapshot_integrity"] = {
+            "is_usable": True,
+            "is_complete": False,
+            "errors": [],
+            "warnings": [{
+                "reason": "pinnacle_market_type_unavailable",
+                "sporttery_market_type": "bqc",
+                "required_pinnacle_market_type": "half_time_full_time",
+            }],
+        }
 
         report = analyze(normalized, max_data_age_minutes=1000000)
 
         self.assertEqual(report["report_status"], "blocked")
+        self.assertIsNone(report["analysis_completeness"])
         self.assertEqual(report["conclusion"], "没有可计算的匹配赛事，停止分析，建议空仓并人工复核。")
 
     def test_markdown_outputs_all_ev_rows_not_only_positive_rows(self):
@@ -341,9 +382,9 @@ class AnalysisTests(unittest.TestCase):
         report = analyze(_normalized(), max_data_age_minutes=1000000)
         markdown = render_markdown(report)
 
-        self.assertIn("比例概率", markdown)
-        self.assertIn("Shin概率", markdown)
-        self.assertIn("指数概率", markdown)
+        self.assertIn("Pinnacle比例去水隐含概率", markdown)
+        self.assertIn("Pinnacle Shin隐含概率", markdown)
+        self.assertIn("Pinnacle指数隐含概率", markdown)
         self.assertIn("正 EV 单项（主算法：比例去水）", markdown)
         self.assertIn("串关候选（主算法：比例去水）", markdown)
 
@@ -352,10 +393,10 @@ class AnalysisTests(unittest.TestCase):
         markdown = render_markdown(report)
         primary, auxiliary = markdown.split("## 辅助去水方法对比（Shin / 指数）")
 
-        self.assertIn("| 比赛 | 玩法 | 盘口 | 选项 | 竞彩赔率 | Pinnacle赔率 | 比例概率 | 比例EV |", primary)
-        self.assertNotIn("Shin概率", primary)
+        self.assertIn("| 比赛 | 玩法 | 盘口 | 选项 | 竞彩赔率 | Pinnacle赔率 | Pinnacle比例去水隐含概率 | 比例EV |", primary)
+        self.assertNotIn("Shin隐含概率", primary)
         self.assertNotIn("指数概率", primary)
-        self.assertIn("Shin概率", auxiliary)
+        self.assertIn("Pinnacle Shin隐含概率", auxiliary)
         self.assertIn("指数EV", auxiliary)
 
     def test_markdown_ev_markers_keep_input_order_and_skip_deep_negative_marker(self):
@@ -455,6 +496,7 @@ class AnalysisTests(unittest.TestCase):
         markdown = render_markdown(report)
 
         self.assertEqual(report["report_status"], "ok")
+        self.assertEqual(report["analysis_completeness"], "partial")
         self.assertEqual([item["outcome"] for item in report["single_ev"]], ["0", "1"])
         self.assertTrue(all(item["partial_market_reason"] == "total_goals_tail_not_equivalent" for item in report["single_ev"]))
         self.assertEqual(round(sum(item["fair_probability"] for item in report["single_ev"]), 6), 0.428571)
@@ -465,7 +507,7 @@ class AnalysisTests(unittest.TestCase):
         self.assertIn("skipped=2+,7+", detail)
         self.assertIn("人工复核明细：Total vs Goals total_goals tail mismatch", markdown)
 
-    def test_market_snapshot_incomplete_blocks_report(self):
+    def test_legacy_missing_market_integrity_becomes_partial_report(self):
         normalized = _normalized()
         normalized["snapshot_integrity"] = {
             "is_usable": False,
@@ -477,10 +519,60 @@ class AnalysisTests(unittest.TestCase):
         report = analyze(normalized, max_data_age_minutes=1000000)
         markdown = render_markdown(report)
 
-        self.assertEqual(report["report_status"], "blocked")
-        self.assertEqual(report["single_ev"], [])
-        self.assertIn("market_snapshot_incomplete", report["snapshot_integrity"]["errors"][0])
+        self.assertEqual(report["report_status"], "ok")
+        self.assertEqual(report["analysis_completeness"], "partial")
+        self.assertTrue(report["single_ev"])
+        self.assertEqual(report["snapshot_integrity"]["errors"], [])
+        self.assertEqual(report["snapshot_integrity"]["warnings"][0]["sporttery_market_type"], "hhad")
+        self.assertEqual(report["agent_summary"]["analysis_completeness"], "partial")
+        self.assertTrue(report["agent_summary"]["review_required"])
+        self.assertIn("pinnacle_market_type_unavailable=1", report["agent_summary"]["manual_review_reasons"])
+        self.assertIn("分析完整性：partial", markdown)
+        self.assertIn("可用于已匹配玩法：True", markdown)
         self.assertIn("Pinnacle 玩法计数：1x2=6", markdown)
+
+    def test_hard_snapshot_integrity_error_still_blocks_report(self):
+        normalized = _normalized()
+        normalized["snapshot_integrity"] = {
+            "is_usable": False,
+            "is_complete": False,
+            "errors": ["snapshot_schema_invalid"],
+            "warnings": [],
+        }
+
+        report = analyze(normalized, max_data_age_minutes=1000000)
+
+        self.assertEqual(report["report_status"], "blocked")
+        self.assertIsNone(report["analysis_completeness"])
+        self.assertEqual(report["single_ev"], [])
+        self.assertEqual(report["snapshot_integrity"]["errors"], ["snapshot_schema_invalid"])
+
+    def test_missing_half_full_keeps_matched_1x2_rows(self):
+        normalized = _normalized()
+        normalized["snapshot_integrity"] = {
+            "is_usable": True,
+            "is_complete": False,
+            "errors": [],
+            "warnings": [{
+                "reason": "pinnacle_market_type_unavailable",
+                "sporttery_market_type": "bqc",
+                "required_pinnacle_market_type": "half_time_full_time",
+                "message": "Sporttery has bqc but Pinnacle has no half_time_full_time",
+            }],
+        }
+        normalized["unmatched"] = [{"reason": "no_equivalent_market", "market": {"market_type": "bqc"}}]
+
+        report = analyze(normalized, max_data_age_minutes=1000000)
+
+        self.assertEqual(report["report_status"], "ok")
+        self.assertEqual(report["analysis_completeness"], "partial")
+        self.assertEqual({row["market_type"] for row in report["single_ev"]}, {"1x2"})
+        self.assertEqual(report["review_summary"]["snapshot_warning_counts"], {"pinnacle_market_type_unavailable": 1})
+        self.assertIn(
+            "missing market: Sporttery bqc requires Pinnacle half_time_full_time",
+            report["agent_summary"]["manual_review_details"],
+        )
+        self.assertNotIn("half_full", {row["market_type"] for row in report["single_ev"]})
 
 
     def test_total_goals_tail_warning_does_not_block_other_markets(self):
@@ -513,6 +605,7 @@ class AnalysisTests(unittest.TestCase):
         report = analyze(normalized, max_data_age_minutes=1000000)
 
         self.assertEqual(report["report_status"], "ok")
+        self.assertEqual(report["analysis_completeness"], "partial")
         self.assertEqual(len(report["single_ev"]), 18)
         self.assertEqual({item["market_type"] for item in report["single_ev"]}, {"1x2", "handicap_3way"})
         self.assertEqual(len(report["unmatched"]), 3)

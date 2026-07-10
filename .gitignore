@@ -18,17 +18,13 @@ env/
 *.egg
 pip-wheel-metadata/
 htmlcov/
+dist/
+build/
 .coverage
 .coverage.*
 summarize_results.py
 scripts/simulate_single_bets.py
 
-
-# Node
-node_modules/
-dist/
-build/
-.next/
 
 # Logs and caches
 *.log

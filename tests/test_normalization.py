@@ -1,5 +1,6 @@
 import unittest
 
+from sporttery_ev_analyzer.analysis import analyze
 from sporttery_ev_analyzer.normalization import normalize_pair
 
 
@@ -330,7 +331,7 @@ class NormalizationTests(unittest.TestCase):
         self.assertTrue(normalized["snapshot_integrity"]["is_usable"])
         self.assertTrue(any(item["reason"] == "total_goals_tail_not_equivalent" for item in normalized["unmatched"]))
 
-    def test_snapshot_integrity_flags_missing_pinnacle_handicap_and_total_goals(self):
+    def test_snapshot_integrity_warns_for_missing_pinnacle_handicap_and_total_goals(self):
         sporttery = {
             "source": "sporttery",
             "fetched_at": "2026-06-25T10:00:00+00:00",
@@ -354,11 +355,20 @@ class NormalizationTests(unittest.TestCase):
 
         normalized = normalize_pair(sporttery, market, max_start_delta_minutes=10)
 
-        self.assertFalse(normalized["snapshot_integrity"]["is_usable"])
+        self.assertTrue(normalized["snapshot_integrity"]["is_usable"])
+        self.assertFalse(normalized["snapshot_integrity"]["is_complete"])
+        self.assertEqual(normalized["snapshot_integrity"]["errors"], [])
         self.assertEqual(normalized["snapshot_integrity"]["market_type_counts"], {"1x2": 1})
-        self.assertTrue(any("market_snapshot_incomplete" in error for error in normalized["snapshot_integrity"]["errors"]))
+        self.assertEqual(
+            {warning["required_pinnacle_market_type"] for warning in normalized["snapshot_integrity"]["warnings"]},
+            {"european_handicap", "exact_total_goals"},
+        )
+        report = analyze(normalized, max_data_age_minutes=1_000_000)
+        self.assertEqual(report["report_status"], "ok")
+        self.assertEqual(report["analysis_completeness"], "partial")
+        self.assertEqual({row["market_type"] for row in report["single_ev"]}, {"1x2"})
 
-    def test_snapshot_integrity_flags_missing_pinnacle_half_full(self):
+    def test_snapshot_integrity_warns_for_missing_pinnacle_half_full(self):
         sporttery = {
             "source": "sporttery",
             "fetched_at": "2026-06-25T10:00:00+00:00",
@@ -378,8 +388,13 @@ class NormalizationTests(unittest.TestCase):
 
         normalized = normalize_pair(sporttery, market, max_start_delta_minutes=10)
 
-        self.assertFalse(normalized["snapshot_integrity"]["is_usable"])
-        self.assertTrue(any("sporttery has bqc" in error for error in normalized["snapshot_integrity"]["errors"]))
+        self.assertTrue(normalized["snapshot_integrity"]["is_usable"])
+        self.assertFalse(normalized["snapshot_integrity"]["is_complete"])
+        self.assertEqual(normalized["snapshot_integrity"]["warnings"][0]["sporttery_market_type"], "bqc")
+        self.assertEqual(
+            normalized["snapshot_integrity"]["warnings"][0]["required_pinnacle_market_type"],
+            "half_time_full_time",
+        )
 
     def test_snapshot_integrity_does_not_block_per_match_missing_equivalent_market(self):
         sporttery = {

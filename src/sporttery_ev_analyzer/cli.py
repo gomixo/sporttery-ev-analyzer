@@ -1,16 +1,18 @@
 from __future__ import annotations
 
 import argparse
+from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
 from .analysis import analyze, render_markdown
-from .backtest import backtest, render_markdown as render_backtest_markdown
+from .backtest import DEFAULT_THRESHOLDS, backtest, render_markdown as render_backtest_markdown
 from .io_utils import read_json, write_json
 from .normalization import normalize_pair
+from .sporttery_parser import capture_to_raw
 
 DEFAULT_RESULTS_PATH = "data/raw/match_results.json"
-DEFAULT_BACKTEST_THRESHOLDS = [0.0, -0.025, -0.05]
+DEFAULT_BACKTEST_THRESHOLDS = list(DEFAULT_THRESHOLDS)
 
 
 def main() -> None:
@@ -26,6 +28,10 @@ def main() -> None:
     normalize_parser.add_argument("--start-before")
     normalize_parser.add_argument("--team-aliases")
 
+    map_parser = subparsers.add_parser("map-sporttery", help="map saved Sporttery row HTML to raw JSON")
+    map_parser.add_argument("--capture", required=True)
+    map_parser.add_argument("--output", required=True)
+
     analyze_parser = subparsers.add_parser("analyze", help="generate JSON and Markdown EV reports")
     analyze_parser.add_argument("--normalized", required=True)
     analyze_parser.add_argument("--json-output", required=True)
@@ -33,9 +39,8 @@ def main() -> None:
     analyze_parser.add_argument("--ev-threshold", type=float, default=0.0)
     analyze_parser.add_argument("--combo-ev-threshold", type=float, default=0.08)
     analyze_parser.add_argument("--combo-size", type=int, action="append")
-    analyze_parser.add_argument("--kelly-fraction", type=float, default=0.1)
-    analyze_parser.add_argument("--max-source-delta-minutes", type=int, default=180)
-    analyze_parser.add_argument("--max-data-age-minutes", type=int, default=240)
+    analyze_parser.add_argument("--max-source-delta-minutes", type=int, default=5)
+    analyze_parser.add_argument("--max-data-age-minutes", type=int, default=15)
 
     backtest_parser = subparsers.add_parser("backtest", help="backtest historical EV reports against final scores")
     backtest_parser.add_argument("--reports-dir", default="data/analysis")
@@ -49,16 +54,17 @@ def main() -> None:
     backtest_parser.add_argument("--start-after")
     backtest_parser.add_argument("--start-before")
 
-    fetch_parser = subparsers.add_parser("fetch-browser", help="safe placeholder for manual low-frequency browser capture")
-    fetch_parser.add_argument("--source", required=True, choices=["sporttery_browser", "pinnacle_browser"])
-    fetch_parser.add_argument("--url", required=True)
-    fetch_parser.add_argument("--output", required=True)
-
     args = parser.parse_args()
+    if args.command == "map-sporttery":
+        raw = capture_to_raw(read_json(args.capture))
+        raw["capture_fingerprints"] = [_file_fingerprint(args.capture)]
+        write_json(args.output, raw)
+        return
+
     if args.command == "normalize":
         normalized = normalize_pair(
-            merge_raw_files([read_json(path) for path in args.sporttery_raw]),
-            merge_raw_files([read_json(path) for path in args.market_raw]),
+            merge_raw_files([_read_raw(path) for path in args.sporttery_raw]),
+            merge_raw_files([_read_raw(path) for path in args.market_raw]),
             max_start_delta_minutes=args.max_start_delta_minutes,
             start_after=args.start_after,
             start_before=args.start_before,
@@ -73,7 +79,6 @@ def main() -> None:
             ev_threshold=args.ev_threshold,
             combo_ev_threshold=args.combo_ev_threshold,
             combo_sizes=tuple(args.combo_size or [2]),
-            kelly_fraction=args.kelly_fraction,
             max_source_delta_minutes=args.max_source_delta_minutes,
             max_data_age_minutes=args.max_data_age_minutes,
         )
@@ -100,11 +105,16 @@ def main() -> None:
         md_path.write_text(render_backtest_markdown(report), encoding="utf-8")
         return
 
-    raise SystemExit(
-        "fetch-browser is a safe manual capture placeholder. Open the official Sporttery or Pinnacle page in a normal browser, "
-        "do not bypass login/captcha/geo restrictions, and save a raw JSON snapshot with source/url/fetched_at/raw_payload. "
-        "This command does not scrape or generate a calculable snapshot automatically."
-    )
+
+
+def _read_raw(path: str) -> dict[str, Any]:
+    raw = dict(read_json(path))
+    raw["input_fingerprints"] = [_file_fingerprint(path)]
+    return raw
+
+
+def _file_fingerprint(path: str) -> dict[str, str]:
+    return {"path": path, "sha256": sha256(Path(path).read_bytes()).hexdigest()}
 
 
 def _match_identity(match: dict[str, Any]) -> tuple:
@@ -168,6 +178,16 @@ def merge_raw_files(raws: list[dict[str, Any]]) -> dict[str, Any]:
 
     merged: dict[str, Any] = dict(first)
     merged["fetched_at"] = fetched_at
+    merged["input_fingerprints"] = [
+        fingerprint
+        for raw in raws
+        for fingerprint in raw.get("input_fingerprints", [])
+    ]
+    merged["capture_fingerprints"] = [
+        fingerprint
+        for raw in raws
+        for fingerprint in raw.get("capture_fingerprints", [])
+    ]
     merged["raw_payload"] = {"matches": merged_matches}
     return merged
 
